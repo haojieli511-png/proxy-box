@@ -14,11 +14,16 @@ import (
 
 type appRouteView struct {
 	appdiscover.DiscoveredApp
-	Policy  string `json:"policy"`
-	Enabled bool   `json:"enabled"`
+	Node     string `json:"node,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Policy   string `json:"policy"`
+	Enabled  bool   `json:"enabled"`
 }
 
 func (a *appRuntime) registerApps(mux *http.ServeMux) {
+	mux.HandleFunc("/api/routes/sites", a.handleSites)
+	mux.HandleFunc("/api/routes/targets", a.handleRouteTargets)
+	mux.HandleFunc("/api/connections", a.handleConnections)
 	mux.HandleFunc("/api/apps/discover", a.handleAppsDiscover)
 	mux.HandleFunc("/api/apps/routes", a.handleAppRoutes)
 	mux.HandleFunc("/api/apps/browse", a.handleAppsBrowse)
@@ -48,6 +53,7 @@ func (a *appRuntime) handleAppsDiscover(rw http.ResponseWriter, r *http.Request)
 		view := appRouteView{DiscoveredApp: app, Policy: "default"}
 		if rule, ok := saved[app.ID]; ok {
 			view.Policy = rule.Policy
+			view.Node, view.Provider = rule.Node, rule.Provider
 			view.Enabled = rule.Enabled
 		}
 		views = append(views, view)
@@ -75,6 +81,8 @@ func (a *appRuntime) handleAppRoutes(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req.ID = strings.ToLower(strings.TrimSpace(req.ID))
+	req.Policy = strings.ToLower(strings.TrimSpace(req.Policy))
+	req.MatchMode = strings.ToLower(strings.TrimSpace(req.MatchMode))
 	if req.ID == "" {
 		app, err := appdiscover.FromPath(runtime.GOOS, firstNonEmpty(req.ExeName, req.AppRoot))
 		if err != nil {
@@ -82,9 +90,7 @@ func (a *appRuntime) handleAppRoutes(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.ID = app.ID
-		if req.ExeName == "" {
-			req.ExeName = app.ExeName
-		}
+		req.ExeName = app.ExeName
 		if req.AppRoot == "" {
 			req.AppRoot = app.AppRoot
 		}
@@ -100,11 +106,23 @@ func (a *appRuntime) handleAppRoutes(rw http.ResponseWriter, r *http.Request) {
 		writeUserErr(rw, errors.New("请使用 POST、PUT 或 DELETE"))
 		return
 	}
-	err := configstore.UpdateConfig(func(cfg *configstore.AppConfig) error {
+	if !remove && req.Policy == "node" {
+		if err := a.checkPin(r.Context(), req.Node, req.Provider); err != nil {
+			writeUserErr(rw, err)
+			return
+		}
+	}
+	if !remove && (strings.ContainsAny(req.AppRoot, ",\r\n") || strings.ContainsAny(req.ExeName, ",\r\n")) {
+		writeUserErr(rw, errors.New("应用路径不能包含逗号或换行"))
+		return
+	}
+	cfg, err := a.changeRoutes(r.Context(), func(cfg *configstore.AppConfig) error {
 		next := make([]configstore.AppRouteRule, 0, len(cfg.AppRoutes))
 		replaced := false
 		for _, cur := range cfg.AppRoutes {
-			if cur.ID == req.ID {
+			sameDir := req.MatchMode == "dir" && cur.MatchMode == "dir" &&
+				req.AppRoot != "" && strings.EqualFold(cur.AppRoot, req.AppRoot)
+			if cur.ID == req.ID || sameDir {
 				if remove {
 					replaced = true
 					continue
@@ -117,6 +135,7 @@ func (a *appRuntime) handleAppRoutes(rw http.ResponseWriter, r *http.Request) {
 				}
 				if req.Policy != "" {
 					cur.Policy = req.Policy
+					cur.Node, cur.Provider = req.Node, req.Provider
 				}
 				cur.Enabled = req.Enabled
 				next = append(next, cur)
@@ -138,23 +157,12 @@ func (a *appRuntime) handleAppRoutes(rw http.ResponseWriter, r *http.Request) {
 			req.Enabled = true
 			next = append(next, req)
 		}
+		if len(configstore.NormalizeAppRoutes(next)) != len(next) {
+			return errors.New("应用分流规则无效")
+		}
 		cfg.AppRoutes = next
 		return nil
 	})
-	if err != nil {
-		writeUserErr(rw, err)
-		return
-	}
-	if a != nil && a.core != nil && a.core.Status().Running {
-		a.opMu.Lock()
-		err = a.reloadLive(r.Context(), nil)
-		a.opMu.Unlock()
-		if err != nil {
-			writeUserErr(rw, err)
-			return
-		}
-	}
-	cfg, err := configstore.LoadConfig()
 	if err != nil {
 		writeUserErr(rw, err)
 		return

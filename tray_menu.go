@@ -153,7 +153,7 @@ func (a *appRuntime) loadTrayMenuState() TrayMenuState {
 		mode = strings.TrimSpace(st.Mode)
 	}
 	state := TrayMenuState{
-		SystemProxyActive: st.Running && settings.SystemProxy,
+		SystemProxyActive: st.Running && a.proxyActive.Load(),
 		Mode:              mode,
 		CoreRunning:       st.Running,
 	}

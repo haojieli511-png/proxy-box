@@ -121,12 +121,23 @@ func FromPath(goos, exePath string) (DiscoveredApp, error) {
 // Merge keeps saved routes that are not running and overlays saved policy fields.
 func Merge(running []DiscoveredApp, saved []configstore.AppRouteRule) []DiscoveredApp {
 	byID := map[string]int{}
+	byDir := map[string]int{}
 	out := append([]DiscoveredApp(nil), running...)
 	for i := range out {
 		byID[out[i].ID] = i
+		if out[i].MatchMode == "dir" && out[i].AppRoot != "" {
+			byDir[stableID("", out[i].AppRoot, "dir")] = i
+		}
 	}
 	for _, rule := range saved {
 		idx, ok := byID[rule.ID]
+		if !ok && rule.MatchMode == "dir" && rule.AppRoot != "" {
+			// Older IDs were derived from whichever process was scanned first.
+			idx, ok = byDir[stableID("", rule.AppRoot, "dir")]
+			if ok {
+				out[idx].ID = rule.ID
+			}
+		}
 		if ok {
 			if rule.Name != "" {
 				out[idx].Name = rule.Name
@@ -336,14 +347,14 @@ func displayName(exe string) string {
 }
 
 func stableID(exe, root, mode string) string {
+	if mode == "dir" && root != "" {
+		sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
+		return "dir_" + hex.EncodeToString(sum[:12])
+	}
 	base := strings.ToLower(displayName(exe))
 	id := strings.Trim(idRe.ReplaceAllString(base, "_"), "_")
 	if id == "" {
 		id = "app"
-	}
-	if mode == "dir" && root != "" {
-		sum := sha256.Sum256([]byte(strings.ToLower(root)))
-		id += "_" + hex.EncodeToString(sum[:3])
 	}
 	if len(id) > 48 {
 		id = id[:48]

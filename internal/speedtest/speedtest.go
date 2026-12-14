@@ -24,6 +24,7 @@ const (
 	// FallbackDownloadURL is tried once when the first URL fails before any HTTP response.
 	FallbackDownloadURL = "https://proof.ovh.net/files/10Mb.dat"
 	DefaultMaxBytes     = 10 << 20
+	UnlimitedMB         = -1
 	DefaultNodeTimeout  = 6 * time.Second
 	DefaultDialTimeout  = 3 * time.Second
 
@@ -70,7 +71,7 @@ type Selector interface {
 // StartRequest is the input for one task.
 // DownloadURL empty means DefaultDownloadURL.
 // FallbackURL empty means FallbackDownloadURL.
-// MaxMB 0 means 10. Any other value must be 5, 10, or 25.
+// MaxMB 0 keeps the legacy 10 MB default. UnlimitedMB disables the byte cap.
 type StartRequest struct {
 	Nodes       []Node
 	MaxMB       int
@@ -117,7 +118,7 @@ func (r *Runner) Start(ctx context.Context, req StartRequest) (taskID string, to
 	if r == nil {
 		return "", 0, errors.New("测速尚未初始化")
 	}
-	maxBytes, err := parseMaxMB(req.MaxMB)
+	maxBytes, err := DownloadLimit(req.MaxMB)
 	if err != nil {
 		return "", 0, err
 	}
@@ -304,14 +305,17 @@ func measure(ctx context.Context, node string, req StartRequest, maxBytes int64,
 	primary := strings.TrimSpace(req.DownloadURL)
 	if primary == "" {
 		primary = DefaultDownloadURL
+		if maxBytes > DefaultMaxBytes || maxBytes == 0 {
+			primary = "https://speed.cloudflare.com/__down?bytes=26214400"
+		}
 	}
 	fallback := strings.TrimSpace(req.FallbackURL)
 	if fallback == "" {
 		fallback = FallbackDownloadURL
 	}
-	total, counted, elapsed, status, err := fetch(ctx, client, primary, maxBytes, nodeTimeout, dialTimeout, now)
+	total, counted, elapsed, status, err := downloadSample(ctx, client, primary, maxBytes, nodeTimeout, dialTimeout, now, strings.TrimSpace(req.DownloadURL) == "")
 	if err != nil && ctx.Err() == nil && primary != fallback {
-		total, counted, elapsed, status, err = fetch(ctx, client, fallback, maxBytes, nodeTimeout, dialTimeout, now)
+		total, counted, elapsed, status, err = downloadSample(ctx, client, fallback, maxBytes, nodeTimeout, dialTimeout, now, strings.TrimSpace(req.FallbackURL) == "")
 	}
 	if ctx.Err() != nil && total < minBytes {
 		res.BytesRead = total
@@ -334,6 +338,33 @@ func measure(ctx context.Context, node string, req StartRequest, maxBytes int64,
 	}
 	res.SpeedBps, res.SpeedMBps = speeds(counted, elapsed)
 	return res
+}
+
+// Built-in payloads are finite. In unlimited mode, continue across EOF
+// within one sampling window. Never replay a user-supplied URL.
+func downloadSample(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, nodeTimeout, dialTimeout time.Duration, now func() time.Time, builtin bool) (total, counted int64, elapsed time.Duration, status int, err error) {
+	if maxBytes != 0 || !builtin {
+		return fetch(ctx, client, rawURL, maxBytes, nodeTimeout, dialTimeout, now)
+	}
+	sample, cancel := context.WithTimeout(ctx, nodeTimeout)
+	defer cancel()
+	start := now()
+	for {
+		n, measured, d, code, readErr := fetch(sample, client, rawURL, 0, nodeTimeout, dialTimeout, now)
+		if total == 0 {
+			if readErr != nil || n < minBytes || code < 200 || code >= 300 || sample.Err() != nil {
+				return n, measured, d, code, readErr
+			}
+			status = code
+		} else if readErr != nil || code < 200 || code >= 300 {
+			break
+		}
+		total += n
+		if sample.Err() != nil || n < minBytes || now().Sub(start) >= nodeTimeout {
+			break
+		}
+	}
+	return total, total, now().Sub(start), status, nil
 }
 
 func fetch(ctx context.Context, client *http.Client, rawURL string, maxBytes int64, nodeTimeout, dialTimeout time.Duration, now func() time.Time) (total, counted int64, elapsed time.Duration, status int, err error) {
@@ -392,7 +423,7 @@ func readLimited(ctx context.Context, body io.ReadCloser, maxBytes int64, nodeTi
 	chunks := 0
 	var tBefore time.Time
 	var tFirst time.Time
-	for total < maxBytes {
+	for maxBytes == 0 || total < maxBytes {
 		if ctx.Err() != nil {
 			break
 		}
@@ -402,11 +433,12 @@ func readLimited(ctx context.Context, body io.ReadCloser, maxBytes int64, nodeTi
 		if chunks == 0 {
 			tBefore = now()
 		}
-		n, readErr := body.Read(buf)
+		chunk := buf
+		if maxBytes > 0 && maxBytes-total < int64(len(buf)) {
+			chunk = buf[:maxBytes-total]
+		}
+		n, readErr := body.Read(chunk)
 		if n > 0 {
-			if remain := maxBytes - total; int64(n) > remain {
-				n = int(remain)
-			}
 			if chunks == 0 {
 				tFirst = now()
 				first = int64(n)
@@ -481,15 +513,18 @@ func speeds(bytes int64, elapsed time.Duration) (bps, mbps float64) {
 	return bps, mbps
 }
 
-func parseMaxMB(maxMB int) (int64, error) {
-	if maxMB == 0 {
-		maxMB = 10
-	}
+// DownloadLimit validates a saved or per-task setting. Zero in the config
+// means the legacy default. Zero bytes in the reader means no byte cap.
+func DownloadLimit(maxMB int) (int64, error) {
 	switch maxMB {
+	case 0:
+		return DefaultMaxBytes, nil
+	case UnlimitedMB:
+		return 0, nil
 	case 5, 10, 25:
 		return int64(maxMB) << 20, nil
 	default:
-		return 0, errors.New("测速大小只允许 5、10 或 25 MB")
+		return 0, errors.New("请选择 5、10、25 MB 或无上限")
 	}
 }
 

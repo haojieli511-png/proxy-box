@@ -133,6 +133,7 @@ func (a *appRuntime) register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/core/bypass-cn", a.handleBypassCN)
 	mux.HandleFunc("/api/core/start", a.handleCoreStart)
 	mux.HandleFunc("/api/core/stop", a.handleCoreStop)
+	mux.HandleFunc("/api/core/ports", a.handleCorePorts)
 	mux.HandleFunc("/api/core/mode", a.handleCoreMode)
 	mux.HandleFunc("/api/core/import-binary", a.handleImportBinary)
 	mux.HandleFunc("/api/browse-core", a.handleBrowseCore)
@@ -189,7 +190,7 @@ func (a *appRuntime) coreStatusResponse() (coreStatusResponse, error) {
 		AIDedicatedPort:   ai,
 		SpeedTestPort:     speed,
 		Settings:          viewSettings(settings),
-		SystemProxyActive: st.Running && settings.SystemProxy,
+		SystemProxyActive: st.Running && a.proxyActive.Load(),
 		GeoReady:          ready,
 		GeoDownloading:    busy,
 		GeoError:          geoErr,
@@ -210,13 +211,7 @@ func (a *appRuntime) handleCoreStart(rw http.ResponseWriter, r *http.Request) {
 		writeUserErr(rw, errors.New("请使用 POST"))
 		return
 	}
-	settings, err := configstore.LoadCoreSettings()
-	if err != nil {
-		writeUserErr(rw, err)
-		return
-	}
-	settings.Enabled = true
-	_, warn, err := a.startCore(r.Context(), settings)
+	_, warn, err := a.startConfigured(r.Context(), true)
 	if err != nil {
 		if errors.Is(err, core.ErrAlreadyRunning) {
 			body, statusErr := a.coreStatusResponse()
@@ -227,7 +222,9 @@ func (a *appRuntime) handleCoreStart(rw http.ResponseWriter, r *http.Request) {
 			writeJSON(rw, http.StatusOK, body)
 			return
 		}
-		a.broadcastCore("error", startFailure(err), 0, 0)
+		if !errors.Is(err, context.Canceled) {
+			a.broadcastCore("error", startFailure(err), 0, 0)
+		}
 		writeErr(rw, errors.New(startFailure(err)))
 		return
 	}
@@ -245,18 +242,10 @@ func (a *appRuntime) handleCoreStop(rw http.ResponseWriter, r *http.Request) {
 		writeUserErr(rw, errors.New("请使用 POST"))
 		return
 	}
-	a.Shutdown()
-	settings, err := configstore.LoadCoreSettings()
-	if err != nil {
+	if err := a.stopCore(true); err != nil {
 		writeUserErr(rw, err)
 		return
 	}
-	settings.Enabled = false
-	if err := configstore.SaveCoreSettings(settings); err != nil {
-		writeUserErr(rw, err)
-		return
-	}
-	a.broadcastCore("stopped", "内核已停止", 0, 0)
 	writeJSON(rw, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -412,13 +401,14 @@ func (a *appRuntime) applySystemProxy(enable bool) (bool, error) {
 			return false, err
 		}
 	}
+	a.proxyActive.Store(enable)
+	a.invalidateTrayState()
 	if err := configstore.UpdateCoreSettings(func(settings *configstore.CoreSettings) error {
 		settings.SystemProxy = enable
 		return nil
 	}); err != nil {
 		return false, err
 	}
-	a.invalidateTrayState()
 	return enable, nil
 }
 
@@ -515,13 +505,6 @@ func (a *appRuntime) updateSubFields(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id = strings.TrimSpace(id)
-	a.opMu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			a.opMu.Unlock()
-		}
-	}()
 	subs, err := configstore.LoadSubscriptions()
 	if err != nil {
 		writeUserErr(rw, err)
@@ -578,19 +561,84 @@ func (a *appRuntime) updateSubFields(rw http.ResponseWriter, r *http.Request) {
 		}
 		sub.UpdateIntervalMin = nonNegative(sub.UpdateIntervalMin)
 	}
-	subs[idx] = sub
-	if err := configstore.SaveSubscriptions(subs); err != nil {
+	var data []byte
+	if sub.URL != subs[idx].URL {
+		var result subscription.UpdateResult
+		result, data, err = subscription.Fetch(r.Context(), sub, a.candidateProxies())
+		if err != nil {
+			writeUserErr(rw, err)
+			return
+		}
+		sub.NodeCount, sub.Usage, sub.UpdatedAt, sub.LastError = result.NodeCount, result.Usage, time.Now(), ""
+	}
+	sub, err = a.commitSubEdit(r.Context(), subs[idx], sub, data)
+	if err != nil {
 		writeUserErr(rw, err)
 		return
 	}
-	if err := a.reloadLive(r.Context(), nil); err != nil {
-		writeUserErr(rw, err)
-		return
-	}
-	a.opMu.Unlock()
-	locked = false
 	a.noteProviderCounts(r.Context())
 	writeJSON(rw, http.StatusOK, subResponse{OK: true, Subscription: sub})
+}
+
+// commitSubEdit publishes a URL and its provider together. Other subscriptions
+// and completed background refreshes may have changed while fetching the URL.
+func (a *appRuntime) commitSubEdit(ctx context.Context, old, next configstore.Subscription, data []byte) (configstore.Subscription, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	subs, err := configstore.LoadSubscriptions()
+	if err != nil {
+		return next, err
+	}
+	idx := subIndex(subs, old.ID)
+	if idx < 0 {
+		return next, errors.New("订阅不存在")
+	}
+	cur := subs[idx]
+	if cur.URL != old.URL || cur.UserAgent != old.UserAgent || cur.Enabled != old.Enabled ||
+		cur.Name != old.Name || cur.Filter != old.Filter || cur.UpdateIntervalMin != old.UpdateIntervalMin {
+		return next, errors.New("订阅已被修改，请刷新后重试")
+	}
+	var undo func() error
+	if data != nil {
+		undo, err = a.replaceProvider(next.ID, data)
+		if err != nil {
+			return next, err
+		}
+	} else {
+		next.NodeCount, next.Usage, next.UpdatedAt, next.LastError = cur.NodeCount, cur.Usage, cur.UpdatedAt, cur.LastError
+	}
+	subs[idx] = next
+	err = configstore.SaveSubscriptions(subs)
+	if err == nil {
+		err = a.reloadLive(ctx, nil)
+		if err != nil {
+			subs[idx] = cur
+			err = errors.Join(err, configstore.SaveSubscriptions(subs))
+		}
+	}
+	if err != nil && undo != nil {
+		err = errors.Join(err, undo())
+	}
+	return next, err
+}
+
+// Caller holds opMu and passes the ID validated by subscription.Fetch.
+func (a *appRuntime) replaceProvider(id string, data []byte) (func() error, error) {
+	path := filepath.Join(a.coreDir, "providers", id+".txt")
+	old, err := os.ReadFile(path)
+	missing := os.IsNotExist(err)
+	if err != nil && !missing {
+		return nil, err
+	}
+	if err := configstore.WriteAtomic(path, data); err != nil {
+		return nil, err
+	}
+	return func() error {
+		if missing {
+			return os.Remove(path)
+		}
+		return configstore.WriteAtomic(path, old)
+	}, nil
 }
 
 func (a *appRuntime) deleteSub(rw http.ResponseWriter, r *http.Request) {
@@ -724,29 +772,39 @@ func (a *appRuntime) handleSubsUpdate(rw http.ResponseWriter, r *http.Request) {
 // A download failure is saved on LastError and returned. A save failure is a subPersistError.
 // Only the result fields are written back. A subscription deleted during the download stays deleted.
 func (a *appRuntime) updateSubscription(ctx context.Context, sub configstore.Subscription) (configstore.Subscription, error) {
-	res, err := subscription.Update(ctx, sub, a.candidateProxies(), filepath.Join(a.coreDir, "providers"))
+	res, data, fetchErr := subscription.Fetch(ctx, sub, a.candidateProxies())
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	subs, err := configstore.LoadSubscriptions()
 	if err != nil {
-		sub.LastError = publicErr(err)
-		if saveErr := a.saveSubResult(sub.ID, func(cur *configstore.Subscription) {
-			cur.LastError = sub.LastError
-		}); saveErr != nil {
-			return sub, &subPersistError{err: saveErr}
+		return sub, &subPersistError{err: err}
+	}
+	idx := subIndex(subs, sub.ID)
+	if idx < 0 {
+		return sub, fetchErr
+	}
+	cur := subs[idx]
+	if cur.URL != sub.URL || cur.UserAgent != sub.UserAgent {
+		cur.LastError = "订阅地址或请求参数已变更，已丢弃旧下载"
+		return cur, errors.New(cur.LastError)
+	}
+	var undo func() error
+	if fetchErr == nil {
+		undo, err = a.replaceProvider(sub.ID, data)
+		if err != nil {
+			return cur, &subPersistError{err: err}
 		}
-		return sub, err
+		cur.NodeCount, cur.Usage, cur.UpdatedAt = res.NodeCount, res.Usage, time.Now()
 	}
-	sub.NodeCount = res.NodeCount
-	sub.Usage = res.Usage
-	sub.UpdatedAt = time.Now()
-	sub.LastError = ""
-	if saveErr := a.saveSubResult(sub.ID, func(cur *configstore.Subscription) {
-		cur.NodeCount = sub.NodeCount
-		cur.Usage = sub.Usage
-		cur.UpdatedAt = sub.UpdatedAt
-		cur.LastError = ""
-	}); saveErr != nil {
-		return sub, &subPersistError{err: saveErr}
+	cur.LastError = publicErr(fetchErr)
+	subs[idx] = cur
+	if err := configstore.SaveSubscriptions(subs); err != nil {
+		if undo != nil {
+			err = errors.Join(err, undo())
+		}
+		return cur, &subPersistError{err: err}
 	}
-	return sub, nil
+	return cur, fetchErr
 }
 
 // reloadSubs hot-reloads the running core from the saved subscriptions and returns the stored list.
@@ -759,26 +817,6 @@ func (a *appRuntime) reloadSubs(ctx context.Context) ([]configstore.Subscription
 	}
 	a.noteProviderCounts(ctx)
 	return configstore.LoadSubscriptions()
-}
-
-// saveSubResult reloads the subscription list under opMu and applies apply to that id.
-// A missing id is left deleted.
-func (a *appRuntime) saveSubResult(id string, apply func(*configstore.Subscription)) error {
-	if apply == nil || id == "" {
-		return nil
-	}
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-	subs, err := configstore.LoadSubscriptions()
-	if err != nil {
-		return err
-	}
-	idx := subIndex(subs, id)
-	if idx < 0 {
-		return nil
-	}
-	apply(&subs[idx])
-	return configstore.SaveSubscriptions(subs)
 }
 
 func (a *appRuntime) handleNodesList(rw http.ResponseWriter, r *http.Request) {
@@ -863,6 +901,13 @@ func (a *appRuntime) handleNodesSelect(rw http.ResponseWriter, r *http.Request) 
 }
 
 func (a *appRuntime) selectRequestedNode(clientID, group, node string) (string, *mihomo.LiveNodeStatus, detector.SystemSnapshot, error) {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		group = mihomo.AIGroupName
+	}
+	picker := a.picker(group)
+	picker.mu.Lock()
+	defer picker.mu.Unlock()
 	client, err := nodeClient(a.snapshot(), clientID)
 	if err != nil {
 		return "", nil, detector.SystemSnapshot{}, err
@@ -871,23 +916,22 @@ func (a *appRuntime) selectRequestedNode(clientID, group, node string) (string, 
 	if err != nil {
 		return "", nil, detector.SystemSnapshot{}, err
 	}
-	trimmed := strings.TrimSpace(group)
-	if trimmed == "" || trimmed == mihomo.AIGroupName {
+	if group == core.ProxyGroupName || group == mihomo.AIGroupName {
+		daily := group == core.ProxyGroupName
+		manual := strings.TrimSpace(node)
+		if (daily && manual == core.BrowsingAutoName) || (!daily && manual == clashscript.AIAutoName) {
+			manual = ""
+		}
 		if err := configstore.UpdateConfig(func(cfg *configstore.AppConfig) error {
-			if node == clashscript.AIAutoName {
-				cfg.NodeSelectionMode = "auto"
-				cfg.ManualNodeName = ""
-				return nil
-			}
-			cfg.NodeSelectionMode = "manual"
-			cfg.ManualNodeName = node
+			cfg.SetManualNode(daily, manual)
 			return nil
 		}); err != nil {
 			return "", live, detector.SystemSnapshot{}, err
 		}
+		picker.lastSwitch = time.Now()
 	}
 	fresh := a.snapshot()
-	msg := nodeSelectMessage(trimmed, node, live)
+	msg := nodeSelectMessage(group, node, live)
 	if a.hub != nil {
 		a.hub.broadcast(sseEvent{
 			Type:       "sync",

@@ -133,6 +133,7 @@
     }
     lastSig = sig;
     root.innerHTML = O.pageHTML(model);
+    if (PB.paintTraffic) PB.paintTraffic();
     bind();
   }
 
@@ -171,14 +172,15 @@
     if (!target || !target.closest) return;
     if (target.closest("#ovCore")) return onPrimary();
     if (target.closest("#ovImport")) return importCore();
-    if (target.closest("#ovOpt")) {
+    if (target.closest("[data-pick]")) {
       event.stopPropagation();
-      return optimize();
+      return optimize(target.closest("[data-pick]").getAttribute("data-pick"));
     }
     if (target.closest("#ovSys")) return toggleSys();
     if (target.closest("#ovBypass")) return toggleBypass();
     if (target.closest("#ovGeoRetry")) return retryGeo();
-    if (target.closest("button")) return;
+    var copy = target.closest("[data-copy-port]");
+    if (copy) return PB.copyText(copy.getAttribute("data-copy-port"), "代理地址已复制");
     var tile = target.closest("[data-go-ch]");
     if (tile) return openGroup(tile.getAttribute("data-go-ch"));
     var jump = target.closest("[data-go]");
@@ -186,14 +188,8 @@
   }
 
   function onKey(event) {
-    var tile = event.target && event.target.closest && event.target.closest("[data-go-ch]");
-    if (tile && event.target === tile && (event.key === "Enter" || event.key === " ")) {
-      event.preventDefault();
-      openGroup(tile.getAttribute("data-go-ch"));
-      return;
-    }
     var jump = event.target && event.target.closest && event.target.closest("[data-go]");
-    if (jump && event.target === jump && (event.key === "Enter" || event.key === " ")) {
+    if (jump && jump.tagName !== "BUTTON" && event.target === jump && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
       PB.goTab(jump.getAttribute("data-go"));
     }
@@ -344,21 +340,12 @@
     });
   }
 
-  function optimize() {
+  function optimize(group) {
     if (optBusy || !core().running) return;
-    optBusy = true;
-    lastSig = "";
-    paint();
-    PB.api("POST", "/api/optimize-node", {}).then(function (res) {
-      if (res && res.snapshot) PB.state.snapshot = res.snapshot;
-      PB.toast((res && res.message) || "已完成优选");
-      return loadNodes();
-    }).catch(function (err) {
-      PB.toast((err && err.message) || "优选失败", "err");
-    }).then(function () {
-      optBusy = false;
-      lastSig = "";
+    PB.policy.pick(group, function (busy) {
+      optBusy = busy ? group : false;
       paint();
+      if (!busy && shown()) loadNodes();
     });
   }
 
@@ -420,7 +407,7 @@
 
   function loadAppRoutes() {
     if (typeof PB.api !== "function") return;
-    PB.api("GET", "/api/apps/discover").then(function (res) {
+    return PB.api("GET", "/api/apps/discover").then(function (res) {
       if (!PB.state) return;
       PB.state.appRoutes = (res && res.apps) || [];
       paint();
@@ -439,11 +426,24 @@
       if (typeof PB.topbar === "function") {
         PB.topbar({
           title: "总览",
-          sub: "内核状态、双通道出口与常用开关",
-          actions: "",
+          sub: "",
+          actions: '<button type="button" class="btn" id="ovRefresh">' + PB.ic("refresh") + "刷新状态</button>",
           acc: ""
         });
       }
+      var refresh = document.getElementById("ovRefresh");
+      if (refresh) refresh.onclick = function () {
+        refresh.disabled = true;
+        refresh.innerHTML = '<span class="spin xs" aria-hidden="true"></span>刷新中';
+        PB.refreshCore().then(function () {
+          return Promise.all([loadNodes(), loadSubs(), loadAppRoutes()]);
+        }).catch(function (err) {
+          PB.toast(err.message || "刷新失败", "err");
+        }).finally(function () {
+          refresh.disabled = false;
+          refresh.innerHTML = PB.ic("refresh") + "刷新状态";
+        });
+      };
       wasRunning = !!core().running;
       paint();
       loadNodes();
@@ -472,6 +472,7 @@
         if (msg.core.phase === "running") loadNodes();
         paint();
       }
+      if (msg.type === "latency" && shown()) loadNodes();
       if (msg.type === "sync") queueOverview();
     }
   });

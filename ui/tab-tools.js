@@ -8,13 +8,61 @@
   var routeQuery = "";
   var routeFilter = "all";
   var tunBusy = false;
+  var section = "apps";
+  var sites = [];
+  var siteError = "";
+  var siteGen = 0;
+  var pinGen = 0;
+  var hasTarget;
+  var wasRunning = false;
+
+  function checkTargets() {
+    var gen = ++pinGen;
+    hasTarget = null;
+    var pins = appsList().concat(sites).some(function (rule) { return rule.policy === "node"; });
+    if (!pins || !PB.state.core || !PB.state.core.running || PB.current() !== "tools") return;
+    PB.api("GET","/api/routes/targets").then(function (data) {
+      if (gen !== pinGen) return;
+      var found = new Set((data.targets || []).map(function (t) { return t.provider + ":" + t.node; }));
+      hasTarget = function (rule) { return found.has(rule.provider + ":" + rule.node); };
+      show();
+    }).catch(function () { /* Unreachable controller is not proof a pin was removed. */ });
+  }
+
+  function flagPin(rule) {
+    if (!hasTarget || rule.policy !== "node" || !rule.enabled || hasTarget(rule)) return rule;
+    return Object.assign({}, rule, { missing: true });
+  }
+
+  function loadSites() {
+    var gen = ++siteGen;
+    return PB.api("GET", "/api/routes/sites").then(function (data) {
+      if (gen !== siteGen) return;
+      sites = data.sites || [];
+      siteError = "";
+      checkTargets();
+      show();
+    }).catch(function (err) {
+      if (gen !== siteGen) return;
+      siteError = err.message;
+      show();
+    });
+  }
+
+  function switchSection(value) {
+    section = value;
+    PB.topbar({ actions: section === "sites" ? PB.policy.siteActions() : L.topbarHTML() });
+    bindTop();
+    show();
+    if (section === "sites") loadSites();
+  }
 
   function appsList() {
     return (PB.state && PB.state.appRoutes) || [];
   }
 
   function paintBadge() {
-    var n = L.configuredCount(appsList());
+    var n = L.configuredCount(appsList()) + sites.filter(function (site) { return site.enabled; }).length;
     PB.setBadge("tools", n ? String(n) : "");
   }
 
@@ -22,15 +70,17 @@
     paintBadge();
     if (!rootEl || PB.current() !== "tools") return;
     var routeState = {
-      apps: appsList(),
+      apps: appsList().map(flagPin),
+      sections: PB.policy ? PB.policy.sections(section) : "",
       tun: (PB.state && PB.state.tun) || {},
       query: routeQuery,
       filter: routeFilter,
       tunBusy: tunBusy
     };
-    var routeSig = L.routingSignature(routeState);
+    var visibleSites = sites.map(flagPin);
+    var routeSig = L.routingSignature(routeState) + JSON.stringify([section, visibleSites, siteError, PB.state.core && PB.state.core.mode]);
     if (routeSig === lastRouteSig && rootEl.querySelector && rootEl.querySelector(".routes-page")) return;
-    rootEl.innerHTML = L.pageHTML([], routeState);
+    rootEl.innerHTML = section === "sites" ? PB.policy.sitesHTML(routeState.sections,visibleSites,siteError) : L.pageHTML([], routeState);
     lastRouteSig = routeSig;
     mountRouting();
   }
@@ -52,6 +102,8 @@
       else search.oninput = onInput;
     }
     if (!PB.mountSeg) return;
+    var sections = rootEl.querySelector("#route-sections");
+    if (sections) PB.mountSeg(sections, switchSection);
     var filterSeg = rootEl.querySelector("#route-filter");
     if (filterSeg) {
       PB.mountSeg(filterSeg, function (value) {
@@ -101,6 +153,7 @@
     if (btn) btn.disabled = true;
     return PB.api("GET", "/api/apps/discover").then(function (res) {
       PB.state.appRoutes = (res && res.apps) || [];
+      checkTargets();
       show();
       if (notify) PB.toast("已刷新运行中的应用", { tone: "info" });
     }).catch(function (err) {
@@ -114,10 +167,7 @@
   function loadRouting() {
     if (!PB.api) return;
     refreshApps(false);
-    PB.api("GET", "/api/tun/status").then(function (res) {
-      PB.state.tun = res || {};
-      show();
-    }).catch(function () {});
+    refreshTunState();
   }
 
   function syncAfterTun() {
@@ -139,8 +189,7 @@
       body: '<div class="form"><label class="fl">程序路径' +
         '<input class="field mono" id="rtManualPath" placeholder="例如 C:\\Program Files\\App\\App.exe">' +
         '<em class="err" id="rtManualErr" hidden></em></label></div>',
-      okLabel: "添加",
-      onOk: function () {
+      actions: [{ label: "取消" }, { label: "添加", kind: "prominent", fn: function () {
         var input = document.getElementById("rtManualPath");
         var errEl = document.getElementById("rtManualErr");
         var raw = input ? String(input.value || "").trim() : "";
@@ -153,7 +202,7 @@
           PB.toast("已添加应用分流规则", { tone: "ok" });
           return refreshApps(false);
         });
-      }
+      } }]
     });
     if (u) {
       var input = document.getElementById("rtManualPath");
@@ -187,6 +236,13 @@
     });
   }
 
+  function refreshTunState() {
+    return PB.api("GET", "/api/tun/status").then(function (res) {
+      PB.state.tun = res || {};
+      show();
+    }).catch(function () {});
+  }
+
   function setTunEnabled(next, stack) {
     tunBusy = true;
     show();
@@ -194,12 +250,13 @@
       PB.state.tun = res || {};
       tunBusy = false;
       show();
-      PB.toast(next ? "TUN 全协议接管已开启" : "已切换为免 TUN 精准模式", { tone: next ? "ok" : "info" });
+      PB.toast(next ? (res.active === false ? "TUN 将在启动内核后生效" : "TUN 全协议接管已开启") : "已切换为免 TUN 精准模式", { tone: next ? "ok" : "info" });
       return syncAfterTun();
     }).catch(function (err) {
       tunBusy = false;
       show();
       PB.toast((err && err.message) || "TUN 切换失败", { tone: "err" });
+      return Promise.all([syncAfterTun(), refreshTunState()]);
     });
   }
 
@@ -232,6 +289,7 @@
         tunBusy = false;
         show();
         PB.toast((err && err.message) || "卸载 TUN 服务失败", { tone: "err" });
+        return Promise.all([syncAfterTun(), refreshTunState()]);
       });
     };
     if (!PB.confirmSheet) return run();
@@ -248,6 +306,14 @@
     var actEl = event.target && event.target.closest ? event.target.closest("[data-act]") : null;
     if (!actEl || actEl.disabled) return;
     var act = actEl.getAttribute("data-act");
+    if (act === "pin-node") {
+      PB.policy.pin(appById(actEl.getAttribute("data-app")), function () { refreshApps(false); });
+      return;
+    }
+    if (act.indexOf("site-") === 0) {
+      PB.policy.siteAction(act, sites[Number(actEl.getAttribute("data-index"))], loadSites);
+      return;
+    }
     if (act === "tun-toggle") {
       if (tunBusy) return;
       var tun = (PB.state && PB.state.tun) || {};
@@ -265,11 +331,13 @@
               PB.state.tun = res || {};
               tunBusy = false;
               show();
-              PB.toast("TUN 全协议接管已开启", { tone: "ok" });
+              PB.toast(res.active === false ? "TUN 将在启动内核后生效" : "TUN 全协议接管已开启", { tone: "ok" });
               return syncAfterTun();
             }).catch(function (err) {
               tunBusy = false;
               show();
+              refreshTunState();
+              syncAfterTun();
               throw err;
             });
           }
@@ -319,7 +387,8 @@
     bar.onclick = function (event) {
       var node = event.target && event.target.closest ? event.target : null;
       if (!node || !node.closest) return;
-      if (node.closest("#rtRefresh")) refreshApps(true);
+      if (node.closest("#siteAdd")) PB.policy.editSite(null,"",loadSites);
+      else if (node.closest("#rtRefresh")) refreshApps(true);
       else if (node.closest("#rtAdd")) addApp();
     };
   }
@@ -327,24 +396,32 @@
   PB.registerTab("tools", {
     enter: function (root) {
       rootEl = root;
-      PB.topbar({ actions: L.topbarHTML() });
-      bindTop();
       root.onclick = onClick;
-      show();
+      switchSection(section);
       loadRouting();
     },
     onSSE: function (msg) {
-      if (!msg || msg.type !== "sync") return;
-      if (PB.current() === "tools") loadRouting();
+      if (!msg || PB.current() !== "tools") return;
+      if (msg.type === "subs") checkTargets();
+      if (msg.type === "sync") {
+        loadRouting();
+        if (section === "sites") loadSites();
+      }
+      if (msg.type === "core" && msg.core && /^(running|stopped|error)$/.test(msg.core.phase)) refreshTunState();
     },
-    onCore: function () {
-      paintBadge();
+    onCore: function (core) {
+      var running = !!(core && core.running);
+      if (wasRunning !== running) checkTargets();
+      wasRunning = running;
+      show();
     }
   });
 
+  if (PB.on) PB.on("sitesChanged", loadSites);
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("DOMContentLoaded", function () {
       if (PB.api) {
+        loadSites();
         PB.api("GET", "/api/apps/discover").then(function (res) {
           PB.state.appRoutes = (res && res.apps) || [];
           paintBadge();

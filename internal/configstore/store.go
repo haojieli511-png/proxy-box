@@ -27,24 +27,29 @@ var (
 
 // AppConfig stores user preferences for the builtin core and the four AI apps.
 type AppConfig struct {
-	ManagedApps          map[string]bool `json:"managedApps,omitempty"`
-	CustomCursorExe      string          `json:"customCursorExe,omitempty"`
-	CustomAntigravityExe string          `json:"customAntigravityExe,omitempty"`
-	CustomCodexExe       string          `json:"customCodexExe,omitempty"`
-	SyncUserEnv          bool            `json:"syncUserEnv"`
-	MinimizeToTray       bool            `json:"minimizeToTray"`
-	AutoOptimizeNode     *bool           `json:"autoOptimizeNode,omitempty"`
-	AutoSyncOnChange     *bool           `json:"autoSyncOnChange,omitempty"`
-	NodeSelectionMode    string          `json:"nodeSelectionMode,omitempty"` // "auto" or "manual"
-	ManualNodeName       string          `json:"manualNodeName,omitempty"`
-	DelayTestURL         string          `json:"delayTestURL,omitempty"`
-	SpeedTestURL         string          `json:"speedTestURL,omitempty"`
-	SpeedTestMaxMB       int             `json:"speedTestMaxMB,omitempty"`
-	AppRoutes            []AppRouteRule  `json:"appRoutes,omitempty"`
+	ManagedApps          map[string]bool         `json:"managedApps,omitempty"`
+	CustomCursorExe      string                  `json:"customCursorExe,omitempty"`
+	CustomAntigravityExe string                  `json:"customAntigravityExe,omitempty"`
+	CustomCodexExe       string                  `json:"customCodexExe,omitempty"`
+	SyncUserEnv          bool                    `json:"syncUserEnv"`
+	MinimizeToTray       bool                    `json:"minimizeToTray"`
+	DailyRouting         SelectionPolicy         `json:"dailyRouting"`
+	AIRouting            SelectionPolicy         `json:"aiRouting"`
+	AutoOptimizeDaily    *bool                   `json:"autoOptimizeDaily,omitempty"`
+	DailyManualNode      string                  `json:"dailyManualNode,omitempty"`
+	AutoOptimizeNode     *bool                   `json:"autoOptimizeNode,omitempty"`
+	AutoSyncOnChange     *bool                   `json:"autoSyncOnChange,omitempty"`
+	NodeSelectionMode    string                  `json:"nodeSelectionMode,omitempty"` // "auto" or "manual"
+	ManualNodeName       string                  `json:"manualNodeName,omitempty"`
+	DelayTestURL         string                  `json:"delayTestURL,omitempty"`
+	SpeedTestURL         string                  `json:"speedTestURL,omitempty"`
+	SpeedTestMaxMB       int                     `json:"speedTestMaxMB,omitempty"`
+	SiteRoutes           []clashscript.SiteRoute `json:"siteRoutes,omitempty"`
+	AppRoutes            []AppRouteRule          `json:"appRoutes,omitempty"`
 }
 
 // AppRouteRule is one user-defined process policy.
-// Policy is dedicated, proxy, or direct. MatchMode is dir or name.
+// Policy is dedicated, proxy, direct, or node. MatchMode is dir or name.
 type AppRouteRule struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -52,6 +57,8 @@ type AppRouteRule struct {
 	AppRoot   string `json:"appRoot"`
 	MatchMode string `json:"matchMode"`
 	Policy    string `json:"policy"`
+	Node      string `json:"node,omitempty"`
+	Provider  string `json:"provider,omitempty"`
 	Enabled   bool   `json:"enabled"`
 }
 
@@ -302,11 +309,16 @@ func rememberConfig(cfg AppConfig) AppConfig {
 
 func cloneConfig(cfg AppConfig) AppConfig {
 	out := cfg
+	out.AppRoutes = append([]AppRouteRule(nil), cfg.AppRoutes...)
+	out.SiteRoutes = append([]clashscript.SiteRoute(nil), cfg.SiteRoutes...)
 	if cfg.ManagedApps != nil {
 		out.ManagedApps = make(map[string]bool, len(cfg.ManagedApps))
 		for id, on := range cfg.ManagedApps {
 			out.ManagedApps[id] = on
 		}
+	}
+	if cfg.AutoOptimizeDaily != nil {
+		out.AutoOptimizeDaily = BoolPtr(*cfg.AutoOptimizeDaily)
 	}
 	if cfg.AutoOptimizeNode != nil {
 		v := *cfg.AutoOptimizeNode
@@ -332,13 +344,25 @@ func normalizeConfig(cfg AppConfig) AppConfig {
 
 func defaultAppConfig() AppConfig {
 	return AppConfig{
-		MinimizeToTray:   true,
-		AutoOptimizeNode: BoolPtr(true),
-		AutoSyncOnChange: BoolPtr(true),
+		MinimizeToTray:    true,
+		DailyRouting:      DefaultSelectionPolicy(),
+		AIRouting:         DefaultSelectionPolicy(),
+		AutoOptimizeDaily: BoolPtr(true),
+		AutoOptimizeNode:  BoolPtr(true),
+		AutoSyncOnChange:  BoolPtr(true),
 	}
 }
 
 func fillAppDefaults(cfg *AppConfig) {
+	if cfg.AutoOptimizeDaily == nil {
+		cfg.AutoOptimizeDaily = BoolPtr(true)
+	}
+	if cfg.DailyRouting.Validate() != nil {
+		cfg.DailyRouting = DefaultSelectionPolicy()
+	}
+	if cfg.AIRouting.Validate() != nil {
+		cfg.AIRouting = DefaultSelectionPolicy()
+	}
 	if cfg.AutoOptimizeNode == nil {
 		cfg.AutoOptimizeNode = BoolPtr(true)
 	}
@@ -454,6 +478,7 @@ type CoreSettings struct {
 	ControllerPort  int    `json:"controllerPort"`
 	AIDedicatedPort int    `json:"aiDedicatedPort"`
 	SpeedTestPort   int    `json:"speedTestPort"`
+	FixedPorts      bool   `json:"fixedPorts,omitempty"`
 	Secret          string `json:"secret"`
 	Mode            string `json:"mode"` // rule, global, or direct
 	BypassCN        bool   `json:"bypassCN"`
@@ -698,11 +723,20 @@ func normalizeAppRoutes(in []AppRouteRule) []AppRouteRule {
 		if rule.MatchMode == "" {
 			rule.MatchMode = "dir"
 		}
+		if rule.MatchMode == "name" && rule.ExeName != "" {
+			// Older manual entries stored the complete path in ExeName.
+			rule.ExeName = filepath.Base(rule.ExeName)
+		}
 		if !appRouteIDRe.MatchString(rule.ID) || seen[rule.ID] {
 			continue
 		}
 		switch rule.Policy {
 		case "dedicated", "proxy", "direct":
+			rule.Node, rule.Provider = "", ""
+		case "node":
+			if !appRouteIDRe.MatchString(rule.Provider) || !clashscript.ValidNode(rule.Node) {
+				continue
+			}
 		default:
 			continue
 		}

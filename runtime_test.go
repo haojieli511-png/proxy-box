@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 
 	"proxy-box/internal/configstore"
 	"proxy-box/internal/core"
+	"proxy-box/internal/platform"
 )
 
 type fakeCore struct {
@@ -538,5 +540,61 @@ func TestEnableSystemProxyDoesNotRunAfterShutdownStarts(t *testing.T) {
 	}
 	if stored.SystemProxy {
 		t.Fatal("system proxy flag stayed on")
+	}
+}
+
+func TestRuntimeUsesPlatformCoreDir(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("USERPROFILE", base)
+	t.Setenv("XDG_DATA_HOME", base)
+	t.Setenv("LOCALAPPDATA", "")
+	want, err := platform.CoreDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newAppRuntime(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.coreDir != want || !filepath.IsAbs(rt.coreDir) {
+		t.Fatalf("got %q want %q", rt.coreDir, want)
+	}
+}
+
+type lateStartCore struct {
+	*fakeCore
+	ready chan struct{}
+}
+
+func (c *lateStartCore) Start(ctx context.Context, bin string, p core.ConfigParams, subs []core.ProviderSpec) (core.Status, error) {
+	st, err := c.fakeCore.Start(ctx, bin, p, subs)
+	close(c.ready)
+	<-ctx.Done() // A ready result was already in flight when Stop arrived.
+	return st, err
+}
+
+func TestStopDuringStartCannotReenableCore(t *testing.T) {
+	useTempConfig(t)
+	fc := &lateStartCore{fakeCore: &fakeCore{}, ready: make(chan struct{})}
+	rt := &appRuntime{core: fc, proxyURLs: func() []string { return nil },
+		ensureBinary: func(context.Context, string, []string, core.ProgressFunc) (string, error) { return "fake", nil },
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, _, err := rt.startConfigured(ctx, true); done <- err }()
+	select {
+	case <-fc.ready:
+	case <-ctx.Done():
+		t.Fatal("start did not reach core")
+	}
+	rec := postJSON(rt.handleCoreStop, "{}")
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("start error: %v", err)
+	}
+	s, err := configstore.LoadCoreSettings()
+	if rec.Code != 200 || err != nil || s.Enabled || fc.running {
+		t.Fatalf("stop %d enabled=%v running=%v err=%v", rec.Code, s.Enabled, fc.running, err)
 	}
 }

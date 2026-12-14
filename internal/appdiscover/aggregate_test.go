@@ -114,3 +114,18 @@ func findApp(apps []DiscoveredApp, exe string) DiscoveredApp {
 	}
 	return DiscoveredApp{}
 }
+
+func TestDirectoryIDStableAndLegacyRuleStillMatches(t *testing.T) {
+	main := RawProcess{Path: "/opt/suite/Main"}
+	helper := RawProcess{Path: "/opt/suite/Helper"}
+	a := Aggregate("linux", []RawProcess{main, helper})
+	b := Aggregate("linux", []RawProcess{helper, main})
+	if len(a) != 1 || len(b) != 1 || a[0].ID != b[0].ID {
+		t.Fatalf("%+v vs %+v", a, b)
+	}
+	old := configstore.AppRouteRule{ID: "main_123456", MatchMode: "dir", AppRoot: a[0].AppRoot, Policy: "direct", Enabled: true}
+	merged := Merge(b, []configstore.AppRouteRule{old})
+	if len(merged) != 1 || merged[0].ID != old.ID || !merged[0].Running {
+		t.Fatalf("merged %+v", merged)
+	}
+}

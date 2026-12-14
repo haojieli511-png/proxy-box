@@ -139,7 +139,12 @@ func TestAllocatePortsSkipsTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	got, err := AllocatePorts(ConfigParams{MixedPort: base, ControllerPort: base + 1, AIDedicatedPort: base + 2, SpeedTestPort: base + 3})
+	request := ConfigParams{MixedPort: base, ControllerPort: base + 1, AIDedicatedPort: base + 2, SpeedTestPort: base + 3, FixedPorts: true}
+	if _, err := AllocatePorts(request); err == nil {
+		t.Fatal("a fixed port must not silently move")
+	}
+	request.FixedPorts = false
+	got, err := AllocatePorts(request)
 	if err != nil {
 		t.Fatal(err)
 	}

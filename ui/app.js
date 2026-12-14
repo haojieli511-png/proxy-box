@@ -33,14 +33,15 @@
   var U = window.PBUtil;
   if (!U) throw new Error("ui/util.js must load before app.js");
 
-  var TAB_ORDER = ["overview", "nodes", "subs", "tools", "diag", "settings"];
+  var TAB_ORDER = ["overview", "nodes", "subs", "tools", "diag", "settings", "monitor"];
   var TAB_META = {
     overview: ["总览", "内核状态、双通道出口与常用开关"],
     nodes: ["代理节点", "日常代理与专属通道各自独立筛选、测速与切换"],
     subs: ["订阅管理", "导入订阅、自动更新周期与流量用量"],
-    tools: ["应用分流", "为运行中的应用自由指定专属通道、常规代理或直连，可选 TUN 全协议接管"],
+    tools: ["智能分流", "规则模式下优先匹配应用，再匹配网站，最后使用内置规则"],
+    monitor: ["实时连接", "仅显示经过内核的流量，记录仅保存在当前窗口内"],
     diag: ["连接诊断", "按通道检测本地端口、出口地区与常用服务连通性"],
-    settings: ["设置", "外观、端口分配、测速参数与通用偏好"]
+    settings: ["设置", "外观、端口、测速、智能选线与通用偏好"]
   };
   var MODE_LABEL = { rule: "规则分流", global: "全局代理", direct: "全部直连" };
   var TOAST_ICON = { ok: "ok-circle", warn: "warn", err: "x-circle", info: "info" };
@@ -322,6 +323,40 @@
     else popTimer = setTimeout(function () { pop.hidden = true; }, 180);
   }
 
+  // Use the same floating menu for form fields and toolbar filters.
+  // A button's native value keeps form state separate from the visible label.
+  function choiceHTML(id, label, items, value, disabled) {
+    var active = items.find(function (item) { return item.v === value; }) || items[0];
+    return '<button type="button" class="field choice" id="' + U.esc(id) +
+      '" value="' + U.esc(active.v) + '" aria-label="' + U.esc(label + "，" + active.label) +
+      '" aria-haspopup="menu" aria-expanded="false" aria-controls="pop"' + (disabled ? " disabled" : "") +
+      '><span class="ellipsis">' + U.esc(active.label) + "</span>" + U.ic("chev-down") + "</button>";
+  }
+
+  function mountChoice(button, label, items, onChange) {
+    if (!button || button.disabled) return;
+    function open() {
+      openMenu(button, {
+        items: items, value: button.value, choice: true, label: label,
+        onPick: function (value) {
+          var item = items.find(function (entry) { return entry.v === value; });
+          if (!item || button.value === value) return;
+          button.value = value;
+          button.querySelector("span").textContent = item.label;
+          button.setAttribute("aria-label", label + "，" + item.label);
+          if (onChange) onChange(value);
+        }
+      });
+    }
+    button.onclick = open;
+    button.onkeydown = function (event) {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      event.preventDefault();
+      event.stopPropagation();
+      open();
+    };
+  }
+
   function openMenu(anchor, cfg) {
     cfg = cfg || {};
     if (!anchor) return;
@@ -363,15 +398,18 @@
     pop.hidden = false;
     pop.classList.remove("open");
     var rect = anchor.getBoundingClientRect();
+    pop.classList.toggle("choice-pop", !!cfg.choice);
+    pop.style.width = cfg.choice ? Math.min(window.innerWidth - 16, Math.max(152, rect.width)) + "px" : "";
+    var tray = pop.querySelector(".menu");
+    if (cfg.label || cfg.title) tray.setAttribute("aria-label", cfg.label || cfg.title);
+    var below = window.innerHeight - rect.bottom - 14;
+    var aboveRoom = rect.top - 14;
+    var above = pop.offsetHeight > below && aboveRoom > below;
+    tray.style.maxHeight = Math.max(40, (above ? aboveRoom : below) - 14) + "px";
     var width = pop.offsetWidth;
     var height = pop.offsetHeight;
     var left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    var top = rect.bottom + 6;
-    var above = false;
-    if (top + height > window.innerHeight - 8) {
-      top = Math.max(8, rect.top - height - 6);
-      above = true;
-    }
+    var top = above ? rect.top - height - 6 : rect.bottom + 6;
     pop.style.left = left + "px";
     pop.style.top = top + "px";
     var originX = Math.max(12, Math.min(Math.max(12, width - 12), rect.left + rect.width / 2 - left));
@@ -379,11 +417,12 @@
     void pop.offsetWidth;
     pop.classList.add("open");
     anchor.setAttribute("aria-expanded", "true");
-    menu = { anchor: anchor };
+    menu = { anchor: anchor, choice: !!cfg.choice };
     Array.prototype.forEach.call(pop.querySelectorAll(".menu-item"), function (btn) {
       btn.addEventListener("click", function () {
         var picked = items[Number(btn.getAttribute("data-i"))];
         closeMenu();
+        if (anchor.isConnected) anchor.focus({preventScroll:true});
         if (picked && typeof cfg.onPick === "function") cfg.onPick(picked.v);
       });
     });
@@ -406,7 +445,8 @@
     }
     var first = pop.querySelector('.menu-item[aria-checked="true"]:not(:disabled)') || pop.querySelector(".menu-item:not(:disabled)");
     if (first) {
-      try { first.focus({ preventScroll: true }); } catch (err) { first.focus(); }
+      first.focus({ preventScroll: true });
+      if (first.offsetTop + first.offsetHeight > tray.clientHeight) tray.scrollTop = first.offsetTop - tray.clientHeight / 2;
     }
   }
 
@@ -420,6 +460,7 @@
   }
 
   function closeSheet() {
+    closeMenu(true);
     var wrap = $("sheet");
     var card = $("sheetCard");
     if (!wrap || wrap.hidden || !wrap.classList.contains("open")) return;
@@ -466,7 +507,7 @@
       btn.disabled = true;
       Promise.resolve().then(function () { return action.fn(btn, card); }).then(function (result) {
         if (btn.isConnected) btn.disabled = false;
-        if (result !== false) closeSheet();
+        if (btn.isConnected && result !== false) closeSheet();
       }).catch(function (err) {
         if (btn.isConnected) btn.disabled = false;
         toast((err && err.message) || "操作失败", { tone: "err" });
@@ -502,6 +543,7 @@
     wrap.classList.add("open");
     if (typeof cfg.onMount === "function") cfg.onMount(card);
     setTimeout(function () {
+      if (menu || !wrap.classList.contains("open")) return;
       var target = card.querySelector("[autofocus]") || card.querySelector(".sheet-f .btn:last-child") || card.querySelector(".sheet-x");
       if (target) target.focus();
     }, 60);
@@ -536,28 +578,14 @@
     return false;
   }
 
-  function syncTopbarHeight() {
-    var main = $("main");
-    var bar = $("topbar");
-    if (main && bar) main.style.setProperty("--tb-h", bar.offsetHeight + "px");
-  }
-
-  function syncScrolled() {
-    var scroller = $("scroll");
-    var bar = $("topbar");
-    if (scroller && bar) bar.classList.toggle("is-scrolled", scroller.scrollTop > 4);
-  }
-
   function setActions(value) {
     setSlot($("tbActions"), value);
-    syncTopbarHeight();
   }
 
   function setAcc(value) {
     var slot = $("tbAcc");
     var filled = setSlot(slot, value);
     if (slot) slot.hidden = !filled;
-    syncTopbarHeight();
   }
 
   function topbar(cfg) {
@@ -601,6 +629,7 @@
     }
   }
 
+  var entranceTimer;
   function goTab(id, opt) {
     opt = opt || {};
     if (TAB_ORDER.indexOf(id) < 0) return;
@@ -612,6 +641,7 @@
     closeMenu(true);
     closeSheet();
     current = id;
+    emit("navigate", id);
     Array.prototype.forEach.call(document.querySelectorAll(".nav-item"), function (btn) {
       var on = btn.getAttribute("data-tab") === id;
       btn.classList.toggle("is-active", on);
@@ -630,11 +660,11 @@
       root.classList.remove("page-in");
       void root.offsetWidth;
       root.classList.add("page-in");
+      clearTimeout(entranceTimer);
+      entranceTimer = setTimeout(function () { root.classList.remove("page-in"); }, 800);
     }
     var scroller = $("scroll");
     if (scroller) scroller.scrollTop = 0;
-    syncScrolled();
-    syncTopbarHeight();
   }
 
   function registerTab(id, tab) {
@@ -719,7 +749,7 @@
         : core.phase;
     }
     paintSide();
-    if (core && (core.phase === "running" || core.phase === "stopped")) refreshCore().catch(function () {});
+    if (core && (core.phase === "running" || core.phase === "stopped" || core.phase === "error")) refreshCore().catch(function () {});
   }
 
   function dispatch(msg) {
@@ -863,12 +893,20 @@
       }
       return;
     }
-    if (menu && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+    if (menu && menu.choice && event.key === "Tab") {
+      var trigger = menu.anchor;
+      closeMenu(true);
+      trigger.focus({preventScroll:true});
+      return;
+    }
+    if (menu && ["ArrowDown", "ArrowUp", "Home", "End"].indexOf(event.key) >= 0 &&
+        event.target.tagName !== "INPUT") {
       var items = Array.prototype.slice.call(document.querySelectorAll("#pop .menu-item:not(:disabled)"));
       if (!items.length) return;
       var index = items.indexOf(document.activeElement);
       var step = event.key === "ArrowDown" ? 1 : -1;
-      items[(index + step + items.length) % items.length].focus();
+      var next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + step + items.length) % items.length;
+      items[next].focus();
       event.preventDefault();
       return;
     }
@@ -882,7 +920,7 @@
       if (typeof field.select === "function") field.select();
       return;
     }
-    if (/^[1-6]$/.test(event.key)) {
+    if (/^[1-7]$/.test(event.key)) {
       var open = $("sheet");
       if (open && !open.hidden && open.classList.contains("open")) return;
       event.preventDefault();
@@ -899,17 +937,15 @@
       });
       if (window.ResizeObserver) new ResizeObserver(function () { placeNav(false); }).observe(nav);
     }
-    var bar = $("topbar");
-    if (bar && window.ResizeObserver) new ResizeObserver(syncTopbarHeight).observe(bar);
     var scroller = $("scroll");
     if (scroller) {
       scroller.addEventListener("scroll", function () {
-        syncScrolled();
         if (menu) closeMenu();
       }, { passive: true });
     }
     var sheet = $("sheet");
     if (sheet) {
+      $("sheetCard").addEventListener("scroll", function () { if (menu) closeMenu(true); }, { passive: true });
       sheet.addEventListener("click", function (event) {
         if (event.target && event.target.id === "sheet") closeSheet();
       });
@@ -948,6 +984,7 @@
   var PB = {
     api: api,
     esc: U.esc,
+    nodeLabel: U.nodeLabel,
     ic: U.ic,
     sw: U.sw,
     el: el,
@@ -963,9 +1000,12 @@
     },
     maskUrl: U.maskUrl,
     on: on,
+    sitesChanged: function () { emit("sitesChanged"); },
     onInput: onInput,
     toast: toast,
     hideToast: hideToast,
+    choiceHTML: choiceHTML,
+    mountChoice: mountChoice,
     openMenu: openMenu,
     closeMenu: closeMenu,
     openSheet: openSheet,

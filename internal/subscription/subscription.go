@@ -42,18 +42,31 @@ type UpdateResult struct {
 // It does not apply sub.Filter. mihomo does that.
 // A failed update leaves the previous file unchanged.
 func Update(ctx context.Context, sub configstore.Subscription, proxyURLs []string, providersDir string) (UpdateResult, error) {
+	if strings.TrimSpace(providersDir) == "" {
+		return UpdateResult{}, errors.New("providers dir is empty")
+	}
+	result, data, err := Fetch(ctx, sub, proxyURLs)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	if err := configstore.WriteAtomic(filepath.Join(providersDir, sub.ID+".txt"), data); err != nil {
+		return UpdateResult{}, err
+	}
+	return result, nil
+}
+
+// Fetch validates a download without replacing the live provider. Callers
+// can recheck the subscription after network I/O before publishing the data.
+func Fetch(ctx context.Context, sub configstore.Subscription, proxyURLs []string) (UpdateResult, []byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := validateID(sub.ID); err != nil {
-		return UpdateResult{}, err
-	}
-	if strings.TrimSpace(providersDir) == "" {
-		return UpdateResult{}, errors.New("providers dir is empty")
+		return UpdateResult{}, nil, err
 	}
 	rawURL, err := parseSubURL(sub.URL)
 	if err != nil {
-		return UpdateResult{}, err
+		return UpdateResult{}, nil, err
 	}
 	ua := strings.TrimSpace(sub.UserAgent)
 	if ua == "" {
@@ -61,13 +74,9 @@ func Update(ctx context.Context, sub configstore.Subscription, proxyURLs []strin
 	}
 	out, header, n, err := fetchAndNormalize(ctx, rawURL, ua, proxyURLs)
 	if err != nil {
-		return UpdateResult{}, err
+		return UpdateResult{}, nil, err
 	}
-	path := filepath.Join(providersDir, sub.ID+".txt")
-	if err := configstore.WriteAtomic(path, out); err != nil {
-		return UpdateResult{}, err
-	}
-	return UpdateResult{NodeCount: n, Usage: parseUsage(header)}, nil
+	return UpdateResult{NodeCount: n, Usage: parseUsage(header)}, out, nil
 }
 
 func validateID(id string) error {

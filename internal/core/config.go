@@ -5,6 +5,7 @@ import (
 	"net"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 
 	"proxy-box/internal/clashscript"
@@ -25,8 +26,7 @@ const (
 	BrowsingAutoName = "⚡ AUTO"
 	DirectName       = "DIRECT"
 
-	healthURL      = mihomo.TestURL
-	healthInterval = 300
+	healthURL = mihomo.TestURL
 )
 
 var providerIDRe = regexp.MustCompile(`^[a-z0-9_-]+$`)
@@ -38,6 +38,7 @@ type ConfigParams struct {
 	ControllerPort  int
 	AIDedicatedPort int
 	SpeedTestPort   int
+	FixedPorts      bool
 	Secret          string
 	Mode            string
 	BypassCN        bool
@@ -46,6 +47,7 @@ type ConfigParams struct {
 	TunEnabled      bool
 	TunStack        string
 	AppRoutes       []AppRoute
+	SiteRoutes      []clashscript.SiteRoute
 }
 
 // AppRoute is one custom process policy rendered into mihomo rules.
@@ -56,6 +58,8 @@ type AppRoute struct {
 	AppRoot   string
 	MatchMode string
 	Policy    string
+	Node      string
+	Provider  string
 	Enabled   bool
 }
 
@@ -102,12 +106,31 @@ func Render(params ConfigParams, providers []ProviderSpec) (string, error) {
 	writeDNSAndTUN(&b, params)
 	b.WriteString("profile:\n  store-selected: true\n")
 	b.WriteString("listeners:\n")
-	writeListener(&b, clashscript.DedicatedListenerName, params.AIDedicatedPort, true, mihomo.AIGroupName)
+	custom, pins, err := customRouting(params)
+	if err != nil {
+		return "", err
+	}
+	useSubRules := len(custom) > 0 && params.Mode == ModeRule
+	if useSubRules {
+		fmt.Fprintf(&b, "  - name: %s\n    type: mixed\n    port: %d\n    listen: '127.0.0.1'\n    udp: true\n    rule: pb-dedicated\n", yamlSingle(clashscript.DedicatedListenerName), params.AIDedicatedPort)
+	} else {
+		writeListener(&b, clashscript.DedicatedListenerName, params.AIDedicatedPort, true, mihomo.AIGroupName)
+	}
 	writeListener(&b, clashscript.SpeedTestListenerName, params.SpeedTestPort, false, clashscript.SpeedTestGroupName)
 	writeProviders(&b, enabled)
 	writeGroups(&b, enabled)
+	for _, pin := range pins {
+		pin.write(&b, enabled)
+	}
+	if useSubRules {
+		b.WriteString("sub-rules:\n  pb-dedicated:\n")
+		for _, line := range custom {
+			fmt.Fprintf(&b, "    - %s\n", yamlSingle(line))
+		}
+		fmt.Fprintf(&b, "    - %s\n", yamlSingle("MATCH,"+mihomo.AIGroupName))
+	}
 	b.WriteString("rules:\n")
-	for _, rule := range renderRules(params.EnabledAIApps, params.AppRoutes, params.BypassCN, params.GeoReady) {
+	for _, rule := range rulesWithCustom(params.EnabledAIApps, custom, params.BypassCN, params.GeoReady) {
 		fmt.Fprintf(&b, "  - %s\n", yamlSingle(rule))
 	}
 	return b.String(), nil
@@ -304,7 +327,9 @@ func writeGroup(b *strings.Builder, name, typ string, proxies, use []string, url
 		}
 	}
 	if url != "" {
-		fmt.Fprintf(b, "    url: %s\n    interval: %d\n    lazy: true\n", yamlSingle(url), healthInterval)
+		// The two groups share providers. Their independent probe timers
+		// live in the app, not in mihomo's single provider scheduler.
+		fmt.Fprintf(b, "    url: %s\n    interval: 0\n    lazy: true\n", yamlSingle(url))
 	}
 	if excludeFilter != "" {
 		fmt.Fprintf(b, "    exclude-filter: %s\n", yamlSingle(excludeFilter))
@@ -312,6 +337,11 @@ func writeGroup(b *strings.Builder, name, typ string, proxies, use []string, url
 }
 
 func renderRules(enabled []string, routes []AppRoute, bypassCN, geoReady bool) []string {
+	custom, _, _ := customRouting(ConfigParams{AppRoutes: routes})
+	return rulesWithCustom(enabled, custom, bypassCN, geoReady)
+}
+
+func rulesWithCustom(enabled, custom []string, bypassCN, geoReady bool) []string {
 	self := clashscript.OwnProcess(runtime.GOOS, runtime.GOARCH)
 	rules := []string{
 		"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
@@ -321,14 +351,10 @@ func renderRules(enabled []string, routes []AppRoute, bypassCN, geoReady bool) [
 		"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
 		"PROCESS-NAME," + self + "," + mihomo.AIGroupName,
 	}
-	for _, route := range routes {
-		if rule, ok := appRouteRule(route); ok {
-			rules = append(rules, rule)
-		}
-	}
+	rules = append(rules, custom...)
 	seenProc := map[string]bool{self: true}
-	seenDomain := map[string]bool{}
-	for _, id := range orderedEnabledApps(enabled) {
+	managed := orderedEnabledApps(enabled)
+	for _, id := range managed {
 		set := clashscript.AppRules[id]
 		for _, name := range set.Processes {
 			if seenProc[name] {
@@ -337,7 +363,15 @@ func renderRules(enabled []string, routes []AppRoute, bypassCN, geoReady bool) [
 			seenProc[name] = true
 			rules = append(rules, "PROCESS-NAME,"+name+","+mihomo.AIGroupName)
 		}
-		for _, domain := range set.DomainSuffixes {
+	}
+	// Domain routing also applies to browsers with no managed IDEs.
+	seenDomain := map[string]bool{}
+	for _, id := range clashscript.AppIDs {
+		for _, domain := range clashscript.AppRules[id].DomainSuffixes {
+			// Keep the broad Google API fallback scoped to managed Antigravity.
+			if domain == "googleapis.com" && !slices.Contains(managed, "antigravity") {
+				continue
+			}
 			if seenDomain[domain] {
 				continue
 			}
@@ -360,18 +394,11 @@ func appRouteRule(route AppRoute) (string, bool) {
 	if !route.Enabled {
 		return "", false
 	}
-	var target string
-	switch route.Policy {
-	case "dedicated":
-		target = mihomo.AIGroupName
-	case "proxy":
-		target = ProxyGroupName
-	case "direct":
-		target = DirectName
-	default:
+	target := policyTarget(route.Policy, route.Node, route.Provider)
+	if target == "" {
 		return "", false
 	}
-	if strings.ContainsAny(route.AppRoot, "\r\n") || strings.ContainsAny(route.ExeName, "\r\n,") {
+	if strings.ContainsAny(route.AppRoot, "\r\n,") || strings.ContainsAny(route.ExeName, "\r\n,") {
 		return "", false
 	}
 	if route.MatchMode == "dir" && strings.TrimSpace(route.AppRoot) != "" {
@@ -406,8 +433,13 @@ func yamlSingle(s string) string {
 }
 
 // AllocatePorts returns four distinct free TCP ports, starting at the requested values.
-// A zero request starts at the default port and moves upward when a port is taken.
+// Automatic allocation moves upward when a port is taken. Fixed ports
+// must all be specified and available.
 func AllocatePorts(p ConfigParams) (Ports, error) {
+	if p.FixedPorts {
+		ports := Ports{Mixed: p.MixedPort, Controller: p.ControllerPort, AIDedicated: p.AIDedicatedPort, SpeedTest: p.SpeedTestPort}
+		return ports, ports.CheckAvailable(Ports{})
+	}
 	mixedStart := p.MixedPort
 	if mixedStart == 0 {
 		mixedStart = DefaultMixedPort

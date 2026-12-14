@@ -19,6 +19,13 @@
     });
   }
 
+  var regions = globalThis.PBRegions || require("./regions.js");
+
+  function nodeLabel(name) {
+    var key = regions.detect(name);
+    return regions.badge(key) + esc(regions.label(name, key));
+  }
+
   function safeClass(value) {
     return String(value == null ? "" : value).replace(/[^A-Za-z0-9 _-]/g, "");
   }
@@ -218,9 +225,10 @@
     ["overview", "总览", "1"],
     ["nodes", "代理节点", "2"],
     ["subs", "订阅管理", "3"],
-    ["tools", "应用分流", "4"],
+    ["tools", "智能分流", "4"],
     ["diag", "连接诊断", "5"],
-    ["settings", "设置", "6"]
+    ["settings", "设置", "6"],
+    ["monitor", "实时连接", "7"]
   ];
 
   function navTitle(platform, label, key) {
@@ -261,6 +269,7 @@
     GLASS_KEY: GLASS_KEY,
     GLASS_DEFAULT: GLASS_DEFAULT,
     esc: esc,
+    nodeLabel: nodeLabel,
     safeClass: safeClass,
     ic: ic,
     sw: sw,

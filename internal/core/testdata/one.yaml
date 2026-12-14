@@ -44,7 +44,7 @@ proxy-groups:
     use:
       - 'alpha'
     url: 'http://www.gstatic.com/generate_204'
-    interval: 300
+    interval: 0
     lazy: true
     exclude-filter: '(?i)剩余|流量|到期|官网|套餐|重置|订阅|网址|失联|群|邀请|距离|下次|说明|过期|维护|故障|通知'
   - name: '🤖 AI-IDE'
@@ -59,7 +59,7 @@ proxy-groups:
     use:
       - 'alpha'
     url: 'http://www.gstatic.com/generate_204'
-    interval: 300
+    interval: 0
     lazy: true
     exclude-filter: '(?i)香港|🇭🇰|Hong Kong|港\d|hktj|hkbn|hkt|澳门|🇲🇴|Macau|中国|大陆|🇨🇳|China|俄罗斯|🇷🇺|Russia|(^|[^a-z])(hk|mo|cn|ru)([^a-z]|$)|剩余|流量|到期|官网|套餐|重置|订阅|网址'
   - name: '🧪 SPEEDTEST'
@@ -76,4 +76,22 @@ rules:
   - 'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve'
   - 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
   - 'PROCESS-NAME,ProxyBox.exe,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,cursor.sh,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,cursor.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,cursorapi.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,cursor-cdn.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,antigravity.google,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,antigravity-unleash.goog,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,generativelanguage.googleapis.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,aistudio.google.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,ai.google.dev,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,anthropic.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,claude.ai,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,claude.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,openai.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,chatgpt.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,oaistatic.com,🤖 AI-IDE'
+  - 'DOMAIN-SUFFIX,oaiusercontent.com,🤖 AI-IDE'
   - 'MATCH,PROXY'

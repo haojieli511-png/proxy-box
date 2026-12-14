@@ -55,3 +55,13 @@ test("app route filters, redesigned layout, and escaping stay clean", function (
   const sigB = T.routingSignature({ apps: apps, query: "disc", filter: "all", tun: { enabled: false } });
   assert.notEqual(sigA, sigB);
 });
+
+test("TUN preference alone does not claim active interception", function () {
+  const state = { apps: [], tun: { enabled: true, active: false, serviceInstalled: true } };
+  const before = T.routingSignature(state);
+  assert.match(T.pageHTML([], state), /TUN 尚未运行/);
+  assert.doesNotMatch(T.pageHTML([], state), /虚拟网卡已接管/);
+  state.tun.active = true;
+  assert.notEqual(before, T.routingSignature(state));
+  assert.match(T.pageHTML([], state), /虚拟网卡已接管/);
+});

@@ -16,7 +16,7 @@ func TestDrawKeepsTheMarkReadableAt16(t *testing.T) {
 		t.Fatalf("center %+v", center)
 	}
 	edge := img.NRGBAAt(8, 1)
-	if edge.A < 200 || edge.G < edge.R {
+	if edge.A < 200 || edge.B < 200 || edge.R >= edge.B {
 		t.Fatalf("edge %+v", edge)
 	}
 }

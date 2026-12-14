@@ -352,9 +352,9 @@
       cards = list.map(function (sub) { return cardHTML(sub || {}, now, state.busy); }).join("");
     }
     return '<div class="subs"><div class="sub-sum">' +
-      '<div class="card stat"><div class="kicker">启用订阅</div><div class="stat-v">' + stats.enabled + "<small>/ " + stats.total + "</small></div></div>" +
-      '<div class="card stat"><div class="kicker">可用节点</div><div class="stat-v">' + stats.nodes + "<small>个</small></div></div>" +
-      '<div class="card stat"><div class="kicker">下次自动更新</div><div class="stat-v" style="font-size:18px;margin-top:8px">' + u.esc(stats.next) + "</div></div>" +
+      '<div class="card stat"><div class="kicker">' + u.ic("layers") + '启用订阅</div><div class="stat-v">' + stats.enabled + "<small>/ " + stats.total + "</small></div></div>" +
+      '<div class="card stat"><div class="kicker">' + u.ic("globe") + '可用节点</div><div class="stat-v">' + stats.nodes + "<small>个</small></div></div>" +
+      '<div class="card stat"><div class="kicker">' + u.ic("clock") + '下次自动更新</div><div class="stat-v" style="font-size:18px;margin-top:8px">' + u.esc(stats.next) + "</div></div>" +
       "</div>" + cards + "</div>";
   }
 

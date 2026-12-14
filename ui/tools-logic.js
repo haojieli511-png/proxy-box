@@ -213,6 +213,7 @@
       if (!q) return true;
       return String(app.name || "").toLowerCase().indexOf(q) >= 0 ||
         String(app.exeName || "").toLowerCase().indexOf(q) >= 0 ||
+        String(app.node || "").toLowerCase().indexOf(q) >= 0 ||
         String(app.appRoot || "").toLowerCase().indexOf(q) >= 0;
     });
   }
@@ -224,10 +225,11 @@
     var installed = !!tun.serviceInstalled;
     var running = !!tun.serviceRunning;
     var stack = tun.stack || "mixed";
-    var title = on ? "TUN 全协议接管" : "免 TUN 精准模式";
+    var pending = on && tun.active === false;
+    var title = pending ? "TUN 尚未运行" : (on ? "TUN 全协议接管" : "免 TUN 精准模式");
     var pillCls = !installed ? "" : (running ? " green" : " blue");
     var pillText = !installed ? "服务未安装" : (running ? "服务运行中" : "已授权");
-    var desc = on
+    var desc = pending ? "请确认服务已授权并启动内核，TUN 才能接管流量" : on
       ? "虚拟网卡已接管流量（" + stack + " 协议栈），不走系统代理的应用也会按下方规则分流"
       : (installed
         ? "后台服务已就绪，开启后可将所有应用（含 CLI、IDE 与 UDP 流量）纳入按应用分流"
@@ -258,6 +260,10 @@
     var segs = u.segHTML("route-" + app.id, POLICIES.map(function (item) {
       return { v: item[0], html: u.esc(item[1]) };
     }), policy, "sm route-seg").replace("<div ", '<div data-app="' + u.esc(app.id) + '" ');
+    var pinned = policy === "node";
+    var pin = '<button type="button" class="btn sm pin-action' + (pinned ? ' pinned' : '') + '" data-act="pin-node" data-app="' + u.esc(app.id) + '" title="' +
+      u.esc(pinned ? "更换节点 · " + app.node : "为这个应用指定独立节点") + '">' + u.ic("link") +
+      '<span class="ellipsis">' + (pinned ? u.nodeLabel(app.node) : "指定节点") + '</span></button>';
     var avColor = appColor(app.id || name);
     var delTitle = app.running ? "恢复默认" : "移除规则";
     var delBtn = '<button type="button" class="ibtn route-del' + (canRemove ? "" : " ghost") + '" data-act="remove-route" data-app="' + u.esc(app.id) + '"' +
@@ -267,11 +273,11 @@
       '<span class="app-av" style="--c:' + avColor + '" aria-hidden="true">' + u.esc(appInitials(name)) + "</span>" +
       '<div class="row-main">' +
         '<div class="route-name"><span class="row-title ellipsis">' + u.esc(name) + "</span>" +
-          (!app.running ? '<span class="tag">离线规则</span>' : "") + "</div>" +
+          (app.missing ? '<span class="row-err">节点缺失，连接被阻止</span>' : !app.running ? '<span class="tag">离线规则</span>' : "") + "</div>" +
         '<div class="caption ellipsis" title="' + u.esc(where) + '"><span class="run-dot' + (app.running ? "" : " off") + '"></span>' +
           u.esc(countText) + (where ? ' · <span class="mono">' + u.esc(where) + "</span>" : "") + "</div>" +
       "</div>" +
-      '<div class="route-ctrl">' + segs + delBtn + "</div></div>";
+      '<div class="route-ctrl">' + segs + pin + delBtn + "</div></div>";
   }
 
   function emptyRoutesHTML(hasFilter) {
@@ -312,6 +318,7 @@
       : emptyRoutesHTML(!!query.trim() || filter !== "all");
     return '<div class="routes-page">' +
       tunHeroHTML(state.tun, !!state.tunBusy) +
+      (state.sections || "") +
       '<div class="route-bar">' +
         '<label class="search">' + u.ic("search") +
           '<input class="field" data-act="route-search" placeholder="搜索应用名称或路径" value="' + u.esc(query) + '">' +
@@ -340,14 +347,14 @@
     var apps = (state.apps || []).map(function (app) {
       return [
         app && app.id, app && app.name, app && app.exeName, app && app.appRoot,
-        app && app.matchMode, app && app.policy, app && app.enabled ? 1 : 0,
+        app && app.matchMode, app && app.policy, app && app.missing, app && app.node, app && app.provider, app && app.enabled ? 1 : 0,
         app && app.running ? 1 : 0, (app && app.processCount) || 0
       ].join("\u0001");
     }).join("\u0002");
     return [
       state.query || "", state.filter || "all", state.tunBusy ? 1 : 0,
       tun.enabled ? 1 : 0, tun.serviceInstalled ? 1 : 0, tun.serviceRunning ? 1 : 0,
-      tun.stack || "", tun.message || "", apps
+      tun.active === false ? 0 : 1, tun.stack || "", tun.message || "", apps
     ].join("\u0003");
   }
 

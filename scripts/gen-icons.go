@@ -7,17 +7,20 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"proxy-box/internal/brandicon"
 )
 
-const manifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const manifestTemplate = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="ProxyBox" version="3.0.1.0"/>
+  <assemblyIdentity type="win32" name="ProxyBox" version="%s.0"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -52,14 +55,26 @@ func main() {
 	if len(os.Args) > 1 {
 		root = os.Args[1]
 	}
-	if err := os.MkdirAll(filepath.Join(root, "assets"), 0755); err != nil {
+	raw, err := os.ReadFile(filepath.Join(root, "VERSION"))
+	if err != nil {
 		fatal(err)
+	}
+	version := strings.TrimSpace(string(raw))
+	if !regexp.MustCompile(`^v\d+\.\d+\.\d+$`).MatchString(version) {
+		fatal(fmt.Errorf("invalid VERSION %q", version))
+	}
+	manifest := fmt.Sprintf(manifestTemplate, strings.TrimPrefix(version, "v"))
+	for _, dir := range []string{"assets", "ui", filepath.Join("internal", "desktop")} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+			fatal(err)
+		}
 	}
 	png1024 := brandicon.Draw(1024)
 	png256 := brandicon.Draw(256)
 	writePNG(filepath.Join(root, "assets", "icon-1024.png"), png1024)
 	writePNG(filepath.Join(root, "assets", "icon-256.png"), png256)
 	writePNG(filepath.Join(root, "internal", "desktop", "icon-256.png"), png256)
+	writePNG(filepath.Join(root, "ui", "mark.png"), brandicon.Draw(128))
 
 	sizes := []int{16, 24, 32, 48, 64, 128, 256}
 	var frames []icoFrame

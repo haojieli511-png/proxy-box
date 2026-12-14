@@ -470,13 +470,18 @@ func TestProviderHealthcheckFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var hits []string
+			selected := AIAutoName
 			srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				hits = append(hits, r.URL.Path)
 				mu.Unlock()
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/proxies":
-					_ = json.NewEncoder(rw).Encode(providerOnlyAIPayload())
+					payload := providerOnlyAIPayload()
+					mu.Lock()
+					payload["proxies"].(map[string]any)[AIGroupName].(map[string]any)["now"] = selected
+					mu.Unlock()
+					_ = json.NewEncoder(rw).Encode(payload)
 				case r.Method == http.MethodGet && r.URL.Path == "/providers/proxies":
 					_ = json.NewEncoder(rw).Encode(uriProviderPayload())
 				case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/group/"):
@@ -492,6 +497,13 @@ func TestProviderHealthcheckFallback(t *testing.T) {
 					rw.WriteHeader(tc.hcStatus)
 					_, _ = io.WriteString(rw, tc.hcBody)
 				case r.Method == http.MethodPut:
+					var body struct{ Name string }
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					mu.Lock()
+					selected = body.Name
+					mu.Unlock()
 					rw.WriteHeader(http.StatusNoContent)
 				default:
 					rw.WriteHeader(http.StatusNotFound)

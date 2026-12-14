@@ -55,6 +55,33 @@ func TestIPCAuthAndPathGuards(t *testing.T) {
 	if err := client.Start(ctx, evil, coreDir, os.Getpid()); err == nil {
 		t.Fatal("wrong name accepted")
 	}
+	// When the child exits but the owner remains alive, the helper must
+	// clear the finished command before the next launch.
+	if err := client.Start(ctx, bin, coreDir, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	child := srv.cmd
+	srv.mu.Unlock()
+	if child == nil {
+		t.Fatal("missing child")
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for until := time.Now().Add(3 * time.Second); ; {
+		running, err := client.Running(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !running {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("helper still reports exited child")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	owner := startOwner(t)
 	if err := client.Start(ctx, bin, coreDir, owner); err != nil {
 		t.Fatalf("start %v", err)

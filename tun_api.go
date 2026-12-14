@@ -50,13 +50,17 @@ func (a *appRuntime) tunStatus() map[string]any {
 		stack = "mixed"
 	}
 	msg := "免 TUN 精准模式"
-	if settings.TunEnabled {
+	active := settings.TunEnabled && a != nil && a.core != nil && a.core.Status().Running && (running || runtime.GOOS == "linux")
+	if active {
 		msg = "TUN 全协议接管"
+	} else if settings.TunEnabled {
+		msg = "TUN 尚未运行"
 	}
-	needs := settings.TunEnabled && !running && runtime.GOOS != "linux"
+	needs := settings.TunEnabled && !installed
 	return map[string]any{
 		"ok":               true,
 		"enabled":          settings.TunEnabled,
+		"active":           active,
 		"stack":            stack,
 		"mode":             mode,
 		"serviceInstalled": installed,
@@ -71,6 +75,8 @@ func (a *appRuntime) handleTunInstall(rw http.ResponseWriter, r *http.Request) {
 		writeUserErr(rw, core.ErrTunServiceNotReady)
 		return
 	}
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
 	if err := a.installTun(); err != nil {
 		writeUserErr(rw, err)
 		return
@@ -79,31 +85,9 @@ func (a *appRuntime) handleTunInstall(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (a *appRuntime) handleTunUninstall(rw http.ResponseWriter, r *http.Request) {
-	old, _ := configstore.LoadCoreSettings()
-	wasRunning := a != nil && a.core != nil && a.core.Status().Running
-	if wasRunning && old.TunEnabled {
-		_ = a.core.Stop()
-	}
-	if a != nil && a.uninstallTun != nil {
-		if err := a.uninstallTun(); err != nil {
-			if wasRunning && old.TunEnabled {
-				startCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-				_, _, _ = a.StartEnabled(startCtx)
-				cancel()
-			}
-			writeUserErr(rw, err)
-			return
-		}
-	}
-	_ = configstore.UpdateCoreSettings(func(s *configstore.CoreSettings) error {
-		s.TunEnabled = false
-		return nil
-	})
-	if wasRunning && old.TunEnabled {
-		startCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-		_, _, _ = a.StartEnabled(startCtx)
-		cancel()
-		a.notifyTunSync("已切换为免 TUN 精准模式")
+	if err := a.changeTun(r.Context(), false, "", true); err != nil {
+		writeUserErr(rw, err)
+		return
 	}
 	writeJSON(rw, http.StatusOK, a.tunStatus())
 }
@@ -141,14 +125,36 @@ func (a *appRuntime) handleTunSet(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (a *appRuntime) applyTun(ctx context.Context, enabled bool, stack string) error {
+	return a.changeTun(ctx, enabled, stack, false)
+}
+
+// Restore the user's proxies before taking the old listeners offline.
+// An uninstalled service cannot be used as a rollback target.
+func (a *appRuntime) changeTun(ctx context.Context, enabled bool, stack string, uninstall bool) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
 	old, err := configstore.LoadCoreSettings()
 	if err != nil {
 		return err
 	}
-	if enabled {
-		ready := a != nil && a.tunReady != nil && a.tunReady()
-		if !ready && runtime.GOOS != "linux" {
-			return core.ErrTunServiceNotReady
+	if uninstall && a.uninstallTun == nil {
+		return core.ErrTunServiceNotReady
+	}
+	if enabled && (a.tunReady == nil || !a.tunReady()) {
+		return core.ErrTunServiceNotReady
+	}
+	restart := a.core != nil && a.core.Status().Running && (!uninstall || old.TunEnabled)
+	if restart {
+		if err := a.stopRuntimeLocked(); err != nil {
+			return err
+		}
+	}
+	if uninstall {
+		if err := a.uninstallTun(); err != nil {
+			if restart {
+				return errors.Join(err, a.restartTunCore(ctx))
+			}
+			return err
 		}
 	}
 	if err := configstore.UpdateCoreSettings(func(s *configstore.CoreSettings) error {
@@ -158,23 +164,28 @@ func (a *appRuntime) applyTun(ctx context.Context, enabled bool, stack string) e
 		}
 		return nil
 	}); err != nil {
+		if restart && !uninstall {
+			return errors.Join(err, a.restartTunCore(ctx))
+		}
 		return err
 	}
-	running := a != nil && a.core != nil && a.core.Status().Running
-	if !running {
+	if !restart {
 		return nil
 	}
-	_ = a.core.Stop()
-	startCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	if _, _, err := a.StartEnabled(startCtx); err != nil {
-		_ = configstore.UpdateCoreSettings(func(s *configstore.CoreSettings) error {
+	if err := a.restartTunCore(ctx); err != nil {
+		if uninstall {
+			return errors.New("TUN 服务已卸载，但内核重启失败，" + publicErr(err))
+		}
+		rollbackErr := configstore.UpdateCoreSettings(func(s *configstore.CoreSettings) error {
 			s.TunEnabled = old.TunEnabled
 			s.TunStack = old.TunStack
 			return nil
 		})
-		if old.Enabled {
-			_, _, _ = a.StartEnabled(startCtx)
+		if rollbackErr == nil && !errors.Is(err, context.Canceled) {
+			rollbackErr = a.restartTunCore(ctx)
+		}
+		if rollbackErr != nil {
+			return errors.New("TUN 切换失败，原配置恢复失败，" + publicErr(rollbackErr))
 		}
 		return err
 	}
@@ -184,4 +195,18 @@ func (a *appRuntime) applyTun(ctx context.Context, enabled bool, stack string) e
 	}
 	a.notifyTunSync(reason)
 	return nil
+}
+
+func (a *appRuntime) restartTunCore(ctx context.Context) error {
+	settings, err := configstore.LoadCoreSettings()
+	if err != nil {
+		return err
+	}
+	startCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	_, _, err = a.startCore(startCtx, settings)
+	if err != nil {
+		a.broadcastCore("error", "内核重启失败，"+publicErr(err), 0, 0)
+	}
+	return err
 }

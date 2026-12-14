@@ -100,7 +100,7 @@ func controllerClient(c ProxyClientInfo) *mihomo.Client {
 	return mc
 }
 
-// OptimizeClientNode selects the lowest-latency compliant node on the builtin 🤖 AI-IDE group.
+// OptimizeClientNode ranks eligible nodes on the builtin 🤖 AI-IDE group.
 func OptimizeClientNode(c ProxyClientInfo) (*mihomo.OptimizeResult, error) {
 	if !c.Running {
 		return nil, fmt.Errorf("内置内核未运行，无法优选节点")

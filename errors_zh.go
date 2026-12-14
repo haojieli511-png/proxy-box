@@ -105,6 +105,9 @@ func startFailure(err error) string {
 		return "已取消启动内核"
 	}
 	msg := publicErr(err)
+	if strings.Contains(msg, "端口") {
+		return msg + "。请在设置中检查端口分配"
+	}
 	if strings.Contains(msg, "mihomo.exe/.zip") {
 		return msg
 	}

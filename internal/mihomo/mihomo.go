@@ -106,6 +106,8 @@ type OptimizeResult struct {
 	AliveCount   int    `json:"aliveCount"`
 	Switched     bool   `json:"switched"`
 	Message      string `json:"message"`
+	Ranking      []Rank `json:"ranking"`
+	Reason       string `json:"reason"`
 }
 
 type proxyItem struct {
@@ -193,7 +195,14 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	limit := int64(4 << 20)
+	if path == "/connections" {
+		limit = 16 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(data)) > limit {
+		return nil, resp.StatusCode, fmt.Errorf("内核返回数据过大")
+	}
 	return data, resp.StatusCode, err
 }
 
@@ -715,132 +724,9 @@ func groupHasMember(all []string, name string) bool {
 	return false
 }
 
-// OptimizeBestNode actively probes compliant (non-HK/CN/RU) nodes inside Mihomo
-// and immediately switches the active AI/Primary group to the lowest-latency reachable node.
+// OptimizeBestNode is the CLI entry point for the dedicated channel.
 func (c *Client) OptimizeBestNode() (*OptimizeResult, error) {
-	if !c.Available() {
-		return nil, fmt.Errorf("未连接到内置内核控制接口，请确认内核已运行")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), controllerCallBudget)
-	defer cancel()
-
-	proxies, err := c.getProxies(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("读取 Mihomo 节点列表失败: %w", err)
-	}
-
-	// Strict isolation: NEVER touch external proxy software's own main group when 🤖 AI-IDE is missing!
-	// Only operate on CursorBox's dedicated 🤖 AI-IDE group so switching nodes never affects external browsing.
-	if _, hasAIIDE := proxies[AIGroupName]; !hasAIIDE {
-		return nil, fmt.Errorf("未检测到独立隔离分组 %s", AIGroupName)
-	}
-	groupName := AIGroupName
-	var candidates []string
-	var delays map[string]int
-
-	if autoGrp, hasAuto := proxies[AIAutoName]; hasAuto {
-		if d, err := c.testGroupDelay(ctx, AIAutoName, groupDelayTimeoutMs); err == nil && len(d) > 0 {
-			delays = d
-		}
-		for _, n := range autoGrp.All {
-			if !IsRestrictedNodeName(n) {
-				candidates = append(candidates, n)
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		for _, n := range proxies[AIGroupName].All {
-			if m, ok := proxies[n]; ok && !isGroupType(m.Type) && !IsRestrictedNodeName(n) {
-				candidates = append(candidates, n)
-			}
-		}
-	}
-
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("当前订阅中未找到非香港/非受限地区节点")
-	}
-
-	// If /group/.../delay returned empty (some Mihomo versions), test candidate nodes concurrently
-	if len(delays) == 0 {
-		delays = c.testNodesConcurrently(ctx, candidates, singleNodeDelayMs)
-	}
-
-	type scoredNode struct {
-		name      string
-		delay     int
-		preferred bool
-		score     int
-	}
-	var alive []scoredNode
-	for _, name := range candidates {
-		d := delays[name]
-		if d <= 0 {
-			continue
-		}
-		pref := IsPreferredNodeName(name)
-		// Give preferred US/JP/SG/TW/KR/EU regions a slight 20ms priority tie-breaker
-		score := d
-		if pref {
-			score -= 20
-		}
-		alive = append(alive, scoredNode{
-			name:      name,
-			delay:     d,
-			preferred: pref,
-			score:     score,
-		})
-	}
-
-	if len(alive) == 0 {
-		return nil, fmt.Errorf("测速完成（共 %d 个合规节点），但暂无可达节点，请检查网络或切换订阅", len(candidates))
-	}
-
-	sort.Slice(alive, func(i, j int) bool {
-		return alive[i].score < alive[j].score
-	})
-	best := alive[0]
-
-	// Switch target group to best node!
-	// If groupName is 🤖 AI-IDE, check whether ⚡ AI-Auto already picked a node within 30ms of best.
-	switched := false
-	if groupName == AIGroupName {
-		// Directly select best node on 🤖 AI-IDE if ⚡ AI-Auto didn't pick it, OR select ⚡ AI-Auto if it matches best
-		refreshed, _ := c.getProxies(ctx)
-		autoNow := ""
-		if refreshed != nil {
-			if ag, ok := refreshed[AIAutoName]; ok {
-				autoNow = ag.Now
-			}
-		}
-		if autoNow == best.name {
-			if proxies[AIGroupName].Now != AIAutoName {
-				_ = c.selectProxy(ctx, AIGroupName, AIAutoName)
-				switched = true
-			}
-		} else {
-			if err := c.selectProxy(ctx, AIGroupName, best.name); err == nil {
-				switched = true
-			}
-		}
-	} else {
-		if proxies[groupName].Now != best.name {
-			if err := c.selectProxy(ctx, groupName, best.name); err != nil {
-				return nil, err
-			}
-			switched = true
-		}
-	}
-
-	// Also ensure primary default selector group isn't stuck on a restricted/HK node when no AI-IDE group exists
-	return &OptimizeResult{
-		GroupName:    groupName,
-		SelectedNode: best.name,
-		DelayMs:      best.delay,
-		TestedCount:  len(candidates),
-		AliveCount:   len(alive),
-		Switched:     switched,
-		Message:      fmt.Sprintf("已自动优选 [%s] 最优合规节点：%s (%d ms)", groupName, best.name, best.delay),
-	}, nil
+	return c.Optimize(context.Background(), PickOptions{Group: AIGroupName})
 }
 
 func (c *Client) testNodesConcurrently(ctx context.Context, nodes []string, timeoutMs int) map[string]int {
@@ -849,12 +735,7 @@ func (c *Client) testNodesConcurrently(ctx context.Context, nodes []string, time
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 
-	// Cap to first 35 nodes to keep optimization snappy (<3.5s)
-	limit := len(nodes)
-	if limit > 35 {
-		limit = 35
-	}
-	for _, n := range nodes[:limit] {
+	for _, n := range nodes {
 		wg.Add(1)
 		go func(nodeName string) {
 			defer wg.Done()

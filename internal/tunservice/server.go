@@ -151,6 +151,13 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		_ = cmd.Wait()
+		s.mu.Lock()
+		if s.cmd == cmd {
+			s.cmd = nil
+			s.owner = 0
+			s.missed = time.Time{}
+		}
+		s.mu.Unlock()
 		if logf != nil {
 			_ = logf.Close()
 		}
@@ -173,7 +180,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	running := s.cmd != nil && s.cmd.Process != nil && s.cmd.ProcessState == nil
+	running := s.cmd != nil && s.cmd.Process != nil
 	pid := 0
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid

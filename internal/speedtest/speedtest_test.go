@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -686,5 +687,41 @@ func assertOnlySpeedTest(t *testing.T, calls [][2]string, nodes ...string) {
 		if call[0] != GroupName || call[0] == "PROXY" || call[0] == "🤖 AI-IDE" || call[1] != nodes[i] {
 			t.Fatalf("call %v", call)
 		}
+	}
+}
+
+func TestUnlimitedReadsPast25MBAndStopsAtCustomEOF(t *testing.T) {
+	const size = 26 << 20
+	proxy, seen := startProxy(t, func(w http.ResponseWriter, r *http.Request) { writeBytes(w, size) })
+	runner := readyRunner(10 * time.Second)
+	req := withMax(baseReq(proxy.URL, []Node{{Name: "US-1"}}, &fakeSel{}), UnlimitedMB)
+	if _, _, err := runner.Start(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, runner)
+	result := runner.Cache()["US-1"]
+	assertOK(t, result)
+	if result.BytesRead != size || len(seen.urls()) != 1 {
+		t.Fatalf("unexpected result %+v urls=%v", result, seen.urls())
+	}
+}
+
+func TestUnlimitedBuiltinContinuesWithinOneWindow(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			writeBytes(w, 64<<10)
+			return
+		}
+		writeBytes(w, 64<<10)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	n, _, _, _, err := downloadSample(ctx, srv.Client(), srv.URL, 0, 400*time.Millisecond, time.Second, time.Now, true)
+	if err != nil || ctx.Err() != nil || n != 128<<10 {
+		t.Fatalf("got %d %v", n, err)
 	}
 }

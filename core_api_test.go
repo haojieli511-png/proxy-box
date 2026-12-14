@@ -28,6 +28,19 @@ func useTempConfig(t *testing.T) {
 	t.Cleanup(func() { configstore.SetBaseDir("") })
 }
 
+func testAppRuntime(t *testing.T) *appRuntime {
+	t.Helper()
+	base := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_DATA_HOME", "LOCALAPPDATA"} {
+		t.Setenv(key, base)
+	}
+	rt, err := newAppRuntime(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rt
+}
+
 func mustAppConfig(t *testing.T) configstore.AppConfig {
 	t.Helper()
 	cfg, err := configstore.LoadConfig()
@@ -181,6 +194,11 @@ func TestCoreStatusSystemProxyActiveFollowsRunningCore(t *testing.T) {
 	}
 
 	rt.core = &fakeCore{running: true}
+	rt.setProxy = func(string, int, string) error { return nil }
+	rt.restore = func() error { return nil }
+	if _, err := rt.applySystemProxy(true); err != nil {
+		t.Fatal(err)
+	}
 	rec = postJSON(rt.handleCoreStatus, "")
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
@@ -189,8 +207,7 @@ func TestCoreStatusSystemProxyActiveFollowsRunningCore(t *testing.T) {
 		t.Fatalf("running body %s", rec.Body.String())
 	}
 
-	settings.SystemProxy = false
-	if err := configstore.SaveCoreSettings(settings); err != nil {
+	if _, err := rt.applySystemProxy(false); err != nil {
 		t.Fatal(err)
 	}
 	rec = postJSON(rt.handleCoreStatus, "")
@@ -352,6 +369,10 @@ func TestCoreStartKeepsRunningWhenFollowUpFails(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"warning"`) || !strings.Contains(rec.Body.String(), "系统代理") {
 		t.Fatalf("body %s", rec.Body.String())
 	}
+	status, err := rt.coreStatusResponse()
+	if err != nil || status.SystemProxyActive || !status.Settings.SystemProxy || rt.loadTrayMenuState().SystemProxyActive {
+		t.Fatalf("failed proxy reported as active: %+v %v", status, err)
+	}
 	var sawRunning bool
 	for {
 		select {
@@ -397,7 +418,7 @@ func TestSubsRoundTripAndCoreNodeCount(t *testing.T) {
 	port := mustPort(t, controller.URL)
 
 	coreFake := &fakeCore{running: false}
-	rt := newAppRuntime(nil)
+	rt := testAppRuntime(t)
 	rt.core = coreFake
 	rt.proxyURLs = func() []string { return nil }
 
@@ -500,7 +521,7 @@ func TestBatchSubUpdateContinuesAfterFailure(t *testing.T) {
 		mode:    core.ModeRule,
 		ports:   core.Ports{Controller: mustPort(t, controller.URL)},
 	}
-	rt := newAppRuntime(nil)
+	rt := testAppRuntime(t)
 	rt.core = coreFake
 	rt.proxyURLs = func() []string { return nil }
 
@@ -581,7 +602,7 @@ func TestBatchUpdateSkipsReloadWhenEveryDownloadFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	fc := &fakeCore{running: true, mode: core.ModeRule}
-	rt := newAppRuntime(nil)
+	rt := testAppRuntime(t)
 	rt.core = fc
 	rt.coreDir = t.TempDir()
 	rt.proxyURLs = func() []string { return nil }
@@ -889,7 +910,7 @@ func TestSubscriptionUserAgentReachesOrigin(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	rt := newAppRuntime(nil)
+	rt := testAppRuntime(t)
 	rt.core = &fakeCore{}
 	rt.proxyURLs = func() []string { return nil }
 

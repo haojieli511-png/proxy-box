@@ -5,9 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"proxy-box/internal/configstore"
 )
@@ -93,4 +96,69 @@ func TestSubscriptionUpdateKeepsEditsAndDropsDeleted(t *testing.T) {
 	if got.ID != "keep" || got.Name != "renamed" || got.Enabled || got.Filter != "keep-me" || got.UserAgent != "ua" || got.NodeCount != 1 || got.LastError != "" {
 		t.Fatalf("stored = %+v", got)
 	}
+}
+
+func TestEditSubscriptionURLPublishesOnlyFreshData(t *testing.T) {
+	useTempConfig(t)
+	fc := &fakeCore{running: true}
+	rt := &appRuntime{core: fc, coreDir: t.TempDir(), proxyURLs: func() []string { return nil }}
+	wait := make(chan struct{})
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/old":
+			close(started)
+			<-wait
+		case "/fail":
+			http.Error(w, "bad", 500)
+			return
+		}
+		io.WriteString(w, "proxies:\n  - name: "+r.URL.Path+"\n")
+	}))
+	defer srv.Close()
+	var once sync.Once
+	release := func() { once.Do(func() { close(wait) }) }
+	defer release()
+	old := configstore.Subscription{ID: "item", URL: srv.URL + "/old", Enabled: true, NodeCount: 9}
+	if err := configstore.SaveSubscriptions([]configstore.Subscription{old}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := rt.updateSubscription(t.Context(), old); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old download did not start")
+	}
+	edit := func(path string) int {
+		req := httptest.NewRequest(http.MethodPut, "/api/subs", strings.NewReader(`{"id":"item","url":"`+srv.URL+path+`"}`))
+		rec := httptest.NewRecorder()
+		rt.handleSubs(rec, req)
+		return rec.Code
+	}
+	if code := edit("/new"); code != 200 {
+		t.Fatalf("edit returned %d", code)
+	}
+	release()
+	if err := <-done; err == nil {
+		t.Fatal("accepted stale result")
+	}
+	check := func() {
+		t.Helper()
+		sub := mustSub(t, "item")
+		raw, err := os.ReadFile(filepath.Join(rt.coreDir, "providers", "item.txt"))
+		if err != nil || sub.URL != srv.URL+"/new" || sub.NodeCount != 1 || sub.UpdatedAt.IsZero() || !strings.Contains(string(raw), "/new") {
+			t.Fatalf("sub %+v file %s err %v", sub, raw, err)
+		}
+	}
+	check()
+	if edit("/fail") == 200 {
+		t.Fatal("failed download succeeded")
+	}
+	check()
+	fc.failReloads = 1
+	if edit("/refused") == 200 {
+		t.Fatal("failed reload succeeded")
+	}
+	check()
 }

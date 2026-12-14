@@ -20,9 +20,8 @@ func RunForeground(coreDir string) error {
 	if err := os.MkdirAll(coreDir, 0o755); err != nil {
 		return err
 	}
-	if err := noteOwner(coreDir); err != nil {
-		return err
-	}
+	// Installation recorded the desktop user. A system daemon must not
+	// overwrite that identity before publishing its address.
 	token, err := loadOrCreateToken(filepath.Join(coreDir, "tun-token"))
 	if err != nil {
 		return err

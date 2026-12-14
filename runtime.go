@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"proxy-box/internal/configstore"
@@ -16,6 +18,7 @@ import (
 	"proxy-box/internal/core"
 	"proxy-box/internal/detector"
 	"proxy-box/internal/diagnostics"
+	"proxy-box/internal/platform"
 	"proxy-box/internal/speedtest"
 	"proxy-box/internal/sysproxy"
 	"proxy-box/internal/tunservice"
@@ -42,7 +45,8 @@ type coreEvent struct {
 // shutdownMu guards system-proxy enable/restore and Shutdown's restore-then-stop section.
 // opMu guards core configuration: mode switches, reloads, subscription list edits, and app switches that reload the core.
 //
-// Lock order is opMu, then shutdownMu. Never take opMu while holding shutdownMu. mu is independent.
+// lifecycleMu serializes starts, stops and TUN transitions. Cancel before waiting for it.
+// Lock order: lifecycleMu, opMu, shutdownMu. mu is independent.
 // Binary download, subscription download, controller network checks, and delay tests run outside opMu.
 // reloadLive is the one load-settings, copy-live-mode, Reload sequence. Callers hold opMu.
 
@@ -60,10 +64,14 @@ type appRuntime struct {
 	detect       func() detector.SystemSnapshot
 	runDiag      func(clientName, proxyHost string, proxyPort int) diagnostics.DiagnosticReport
 
-	mu          sync.Mutex
-	cancelStart context.CancelFunc
-	shutdownMu  sync.Mutex
-	opMu        sync.Mutex
+	mu                    sync.Mutex
+	cancelStart           context.CancelFunc
+	lifecycleMu           sync.Mutex
+	proxyActive           atomic.Bool
+	dailyPicker, aiPicker channelPicker
+	routingEpoch          atomic.Uint64
+	shutdownMu            sync.Mutex
+	opMu                  sync.Mutex
 
 	geoOnce      sync.Once
 	geo          *geoCtl
@@ -76,8 +84,15 @@ type appRuntime struct {
 	uninstallTun func() error
 }
 
-func newAppRuntime(hub *sseHub) *appRuntime {
-	dir := filepath.Join(os.Getenv("LOCALAPPDATA"), "ProxyBox", "core")
+func newAppRuntime(hub *sseHub) (*appRuntime, error) {
+	dir, err := platform.CoreDir()
+	if err != nil {
+		return nil, fmt.Errorf("无法创建内核目录: %w", err)
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("无法解析内核目录: %w", err)
+	}
 	mgr := core.NewManager(dir)
 	a := &appRuntime{
 		hub:     hub,
@@ -93,9 +108,9 @@ func newAppRuntime(hub *sseHub) *appRuntime {
 		importBinary: core.ImportBinary,
 		flight:       newSubFlight(),
 	}
-	mgr.SetExitHook(a.handleCoreExit)
+	bindCoreExit(a)
 	wireTun(a, mgr)
-	return a
+	return a, nil
 }
 
 func wireTun(a *appRuntime, mgr *core.Manager) {
@@ -120,6 +135,14 @@ func (c coreDirTun) Start(ctx context.Context, binaryPath, coreDir string, owner
 	return nil
 }
 
+func (c coreDirTun) Running(ctx context.Context) (bool, error) {
+	client, err := tunservice.Open(c.dir)
+	if err != nil {
+		return false, err
+	}
+	return client.Running(ctx)
+}
+
 func (c coreDirTun) Stop(ctx context.Context) error {
 	client, err := tunservice.Open(c.dir)
 	if err != nil {
@@ -133,20 +156,36 @@ func (a *appRuntime) handleCoreExit() {
 	if a == nil {
 		return
 	}
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
 	a.shutdownMu.Lock()
-	if a.restore != nil {
-		_ = a.restore()
-	}
-	if a.restoreApps != nil {
-		_ = a.restoreApps()
-	}
-	a.shutdownMu.Unlock()
-	_ = configstore.UpdateCoreSettings(func(settings *configstore.CoreSettings) error {
+	defer a.shutdownMu.Unlock()
+	err := a.restoreLocked()
+	err = errors.Join(err, configstore.UpdateCoreSettings(func(settings *configstore.CoreSettings) error {
 		settings.SystemProxy = false
 		return nil
-	})
-	a.broadcastCore("error", "内核意外退出，已还原系统代理", 0, 0)
+	}))
+	msg := "内核意外退出，已还原系统代理"
+	if err != nil {
+		msg = "内核意外退出，代理设置未能完全还原，请检查系统和应用代理"
+	}
+	a.broadcastCore("error", msg, 0, 0)
 	a.invalidateTrayState()
+}
+
+// Caller holds shutdownMu. Attempt both restores even if one fails.
+func (a *appRuntime) restoreLocked() error {
+	var err error
+	if a.restore != nil {
+		err = a.restore()
+	}
+	if err == nil {
+		a.proxyActive.Store(false)
+	}
+	if a.restoreApps != nil {
+		err = errors.Join(err, a.restoreApps())
+	}
+	return err
 }
 
 func bindCoreExit(a *appRuntime) {
@@ -157,58 +196,92 @@ func bindCoreExit(a *appRuntime) {
 	if !ok {
 		return
 	}
-	hook.SetExitHook(a.handleCoreExit)
+	hook.SetExitHook(func() {
+		a.lifecycleMu.Lock()
+		defer a.lifecycleMu.Unlock()
+		// An old exit callback may have queued behind a successful restart.
+		if !a.core.Status().Running {
+			a.handleCoreExit()
+		}
+	})
 }
 
-// Shutdown stops a download test, cancels geo work, restores the system proxy, and then stops the core.
-// A second call repeats that order. Overlapping calls wait and do the same.
+// Shutdown preserves the startup preference when quitting the application.
 func (a *appRuntime) Shutdown() {
-	if a == nil {
-		return
+	if a != nil {
+		_ = a.stopCore(false)
 	}
+}
+
+func (a *appRuntime) stopCore(disable bool) error {
 	a.mu.Lock()
-	cancel := a.cancelStart
+	if a.cancelStart != nil {
+		a.cancelStart()
+	}
+	a.mu.Unlock()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	err := a.stopRuntimeLocked()
+	if disable {
+		err = errors.Join(err, configstore.UpdateCoreSettings(func(s *configstore.CoreSettings) error {
+			s.Enabled = false
+			return nil
+		}))
+		a.broadcastCore("stopped", "内核已停止", 0, 0)
+	}
+	return err
+}
+
+// Caller holds lifecycleMu. TUN transitions also use this restore-before-stop sequence.
+func (a *appRuntime) stopRuntimeLocked() error {
+	a.mu.Lock()
 	speed := a.speed
 	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 	if speed != nil {
 		speed.Stop()
 	}
 	a.cancelGeo()
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
 	a.shutdownMu.Lock()
 	defer a.shutdownMu.Unlock()
-	if a.restore != nil {
-		_ = a.restore()
-	}
-	if a.restoreApps != nil {
-		_ = a.restoreApps()
-	}
+	err := a.restoreLocked()
 	if a.core != nil {
-		_ = a.core.Stop()
+		err = errors.Join(err, a.core.Stop())
 	}
+	a.invalidateTrayState()
+	return err
 }
 
 func (a *appRuntime) bootCore() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	if _, _, err := a.StartEnabled(ctx); err != nil {
+	if _, _, err := a.StartEnabled(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		a.broadcastCore("error", startFailure(err), 0, 0)
 	}
 }
 
 func (a *appRuntime) StartEnabled(ctx context.Context) (core.Status, string, error) {
+	return a.startConfigured(ctx, false)
+}
+
+func (a *appRuntime) startConfigured(ctx context.Context, force bool) (core.Status, string, error) {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
 	settings, err := configstore.LoadCoreSettings()
 	if err != nil {
 		return core.Status{}, "", err
 	}
-	if !settings.Enabled {
+	if !force && !settings.Enabled {
 		return core.Status{}, "", nil
+	}
+	if st := a.core.Status(); st.Running {
+		return st, "", nil
 	}
 	return a.startCore(ctx, settings)
 }
 
+// Caller holds lifecycleMu. opMu stays available during downloads and startup.
 func (a *appRuntime) startCore(ctx context.Context, settings configstore.CoreSettings) (core.Status, string, error) {
 	runCtx, cancel := a.replaceStart(ctx)
 	defer cancel()
@@ -236,6 +309,13 @@ func (a *appRuntime) startCore(ctx context.Context, settings configstore.CoreSet
 	}
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+	if err := runCtx.Err(); err != nil {
+		return core.Status{}, "", errors.Join(err, a.core.Stop())
+	}
+	st = a.core.Status()
+	if !st.Running {
+		return core.Status{}, "", core.ErrNotRunning
+	}
 	settings.Enabled = true
 	settings.MixedPort = st.Ports.Mixed
 	settings.ControllerPort = st.Ports.Controller
@@ -262,6 +342,8 @@ func (a *appRuntime) startCore(ctx context.Context, settings configstore.CoreSet
 	if warn != "" {
 		msg = warn
 	}
+	a.invalidateTrayState()
+	a.routingEpoch.Add(1)
 	a.broadcastCore("running", msg, 0, 0)
 	return st, warn, nil
 }
@@ -280,10 +362,17 @@ func (a *appRuntime) replaceStart(parent context.Context) (context.Context, cont
 func (a *appRuntime) enableSystemProxy(ctx context.Context, port int) error {
 	a.shutdownMu.Lock()
 	defer a.shutdownMu.Unlock()
-	if ctx.Err() != nil || a.core == nil || !a.core.Status().Running || a.setProxy == nil || port <= 0 {
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return a.setProxy("127.0.0.1", port, "")
+	if a.core == nil || !a.core.Status().Running || a.setProxy == nil || port <= 0 {
+		return core.ErrNotRunning
+	}
+	if err := a.setProxy("127.0.0.1", port, ""); err != nil {
+		return err
+	}
+	a.proxyActive.Store(true)
+	return nil
 }
 
 func (a *appRuntime) candidateProxies() []string {
@@ -341,6 +430,7 @@ func (a *appRuntime) reloadLive(ctx context.Context, mutate func(*configstore.Co
 	if err := a.core.Reload(ctx, a.coreParams(settings), providerSpecs(subs)); err != nil {
 		return err
 	}
+	a.routingEpoch.Add(1)
 	a.kickGeoDownload()
 	return nil
 }
@@ -461,6 +551,7 @@ func (a *appRuntime) coreParams(settings configstore.CoreSettings) core.ConfigPa
 		ControllerPort:  settings.ControllerPort,
 		AIDedicatedPort: settings.AIDedicatedPort,
 		SpeedTestPort:   settings.SpeedTestPort,
+		FixedPorts:      settings.FixedPorts,
 		Secret:          settings.Secret,
 		Mode:            settings.Mode,
 		BypassCN:        settings.BypassCN,
@@ -469,6 +560,7 @@ func (a *appRuntime) coreParams(settings configstore.CoreSettings) core.ConfigPa
 		TunEnabled:      settings.TunEnabled,
 		TunStack:        settings.TunStack,
 		AppRoutes:       coreAppRoutes(cfg.AppRoutes),
+		SiteRoutes:      cfg.SiteRoutes,
 	}
 }
 
@@ -480,7 +572,7 @@ func coreAppRoutes(in []configstore.AppRouteRule) []core.AppRoute {
 	for _, rule := range in {
 		out = append(out, core.AppRoute{
 			ID: rule.ID, Name: rule.Name, ExeName: rule.ExeName, AppRoot: rule.AppRoot,
-			MatchMode: rule.MatchMode, Policy: rule.Policy, Enabled: rule.Enabled,
+			MatchMode: rule.MatchMode, Policy: rule.Policy, Enabled: rule.Enabled, Node: rule.Node, Provider: rule.Provider,
 		})
 	}
 	return out

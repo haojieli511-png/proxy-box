@@ -18,18 +18,12 @@
   var renderedSig = "";
 
   var PORTS = [
-    ["mixed", "日常代理端口", "系统代理与浏览器使用", "globe", "var(--green)"],
+    ["mixed", "日常代理端口", "系统代理与浏览器使用", "globe", "var(--blue)"],
     ["ai", "专属通道端口", "专属应用与独立代理端口", "route", "var(--indigo)"],
     ["controller", "控制 API 端口", "external-controller，仅本机访问", "cpu", "#8e8e93"],
     ["speed", "测速端口", "测网速时独占，避免干扰正常流量", "gauge", "var(--blue)"]
   ];
-  var EXES = [
-    ["customCursorExe", "Cursor 可执行文件路径", "留空则自动检测 Cursor.exe"],
-    ["customAntigravityExe", "Antigravity 可执行文件路径", "留空则自动检测 Antigravity.exe"],
-    ["customCodexExe", "Codex 可执行文件路径", "留空则自动检测 codex.exe / codex.cmd"]
-  ];
   var PREFS = [
-    ["autoOptimizeNode", "启动时自动优选专属通道节点", "按延迟选择合规地区中最快的节点"],
     ["autoSyncOnChange", "节点变更时自动同步 AI 工具", "已托管的应用无需手动点同步"],
     ["syncUserEnv", "写入 Windows 用户环境变量", "让新打开的终端默认走专属通道"],
     ["minimizeToTray", "关闭窗口时最小化到托盘", "内核保持在后台运行"]
@@ -71,11 +65,11 @@
     if (!U) {
       if (kind === "import") return "导入 mihomo.exe / .zip";
       if (kind === "env") return "写入 Windows 用户环境变量";
-      return "留空则自动检测 Cursor.exe";
+      return "";
     }
     if (kind === "import") return U.coreImportLabel(platform);
     if (kind === "env") return U.syncEnvLabel(platform);
-    return U.cursorPlaceholder(platform);
+    return "";
   }
 
   function icon(name, color) {
@@ -153,6 +147,14 @@
     markField(fields.delayTestURL, errors.delayTestURL || "");
     markField(fields.speedTestURL, errors.speedTestURL || "");
     if (fields.maxErr) fields.maxErr.textContent = errors.speedTestMaxMB || "";
+    L.POLICY_KEYS.forEach(function (key) {
+      var field = fields[key];
+      if (!field || !field._err) return;
+      markField(field, errors[key] || "");
+      field.setAttribute("aria-invalid", errors[key] ? "true" : "false");
+      field._less.disabled = Number(draft[key]) <= field._limits.min;
+      field._more.disabled = Number(draft[key]) >= field._limits.max;
+    });
   }
 
   function refreshBar() {
@@ -171,6 +173,85 @@
     });
   }
 
+  function editPorts(focusKey) {
+    var status = PB.state.core || {};
+    var ports = L.portsFrom(status);
+    var defaults = L.portsFrom({});
+    var inputs = {}, busy = false;
+    function check() {
+      var values = {};
+      PORTS.forEach(function (item) { values[item[0]] = inputs[item[0]].value; });
+      var result = L.validatePorts(values);
+      PORTS.forEach(function (item) {
+        var key = item[0], input = inputs[key];
+        input.classList.toggle("invalid", !!result.errors[key]);
+        input.setAttribute("aria-invalid", result.errors[key] ? "true" : "false");
+        input.nextElementSibling.textContent = result.errors[key] || "";
+      });
+      return result;
+    }
+    PB.openSheet({
+      title: "修改端口",
+      sub: status.running ? "应用后将自动重启内核，现有连接和测速会中断。" : "保存后，下次启动内核时使用新端口。",
+      body: '<div class="port-grid">' + PORTS.map(function (item) {
+        var key = item[0];
+        return '<label class="fl">' + item[1] +
+          '<input class="field mono" type="text" inputmode="numeric" autocomplete="off" id="port-' + key +
+          '" value="' + ports[key] + '" aria-describedby="error-' + key + '"' +
+          (key === (focusKey || "mixed") ? " autofocus" : "") +
+          '><span id="error-' + key + '" class="row-err"></span></label>';
+      }).join("") + '</div><p class="caption port-note">端口不可重复。系统代理和托管应用会同步更新，手动配置的客户端需要自行修改。</p>' +
+        '<div class="row-err" role="alert" id="port-error"></div>',
+      onMount: function (card) {
+        PORTS.forEach(function (item) {
+          var input = inputs[item[0]] = card.querySelector("#port-" + item[0]);
+          input.oninput = function () {
+            card.querySelector("#port-error").textContent = "";
+            check();
+          };
+          input.onfocus = function () { input.select(); };
+        });
+      },
+      actions: [
+        { label: "恢复默认", kind: "plain", fn: function (btn, card) {
+          if (busy) return false;
+          PORTS.forEach(function (item) { inputs[item[0]].value = defaults[item[0]]; });
+          card.querySelector("#port-error").textContent = "";
+          check();
+          return false;
+        } },
+        { label: "取消" },
+        { label: status.running ? "应用并重启" : "保存端口", kind: "prominent", fn: function (btn, card) {
+          var result = check();
+          if (!result.ok || busy) return false;
+          var changed = PORTS.some(function (item) { return Number(inputs[item[0]].value) !== ports[item[0]]; });
+          if (!changed) return true;
+          busy = true;
+          var oldLabel = btn.textContent;
+          btn.textContent = "应用中…";
+          var error = card.querySelector("#port-error");
+          var controls = card.querySelectorAll("input, button:not(.prominent)");
+          controls.forEach(function (el) { el.disabled = true; });
+          return PB.api("POST", "/api/core/ports", result.body).then(function (response) {
+            paintPorts(response);
+            toast(response.running ? "端口已更新，内核已重启" : "端口已保存");
+            return true;
+          }).catch(function (err) {
+            error.textContent = err.message || "修改端口失败";
+            if (!btn.isConnected) toast(error.textContent, "err");
+            return false;
+          }).finally(function () {
+            busy = false;
+            btn.textContent = oldLabel;
+            controls.forEach(function (el) { el.disabled = false; });
+            PB.refreshCore().catch(function () {});
+            PB.refreshSnapshot().catch(function () {});
+          });
+        } }
+      ]
+    });
+  }
+
   function fieldRow(title, input, hint) {
     var err = h("div", { class: "row-err", text: "" });
     input._err = err;
@@ -179,6 +260,90 @@
       input,
       err,
       hint ? h("div", { class: "row-sub", text: hint }) : null
+    );
+  }
+
+  function settingsGroup(title, list, note, action) {
+    return h("section", { class: "settings-group" },
+      h("h3", { class: "group-t" }, h("span", { text: title }), action || null), list, note || null
+    );
+  }
+
+  function settingSwitch(key, title) {
+    var button = h("button", {
+      class: "sw",
+      attrs: { role: "switch", "aria-checked": String(!!draft[key]), "aria-label": title },
+      on: { click: function () {
+        draft[key] = !draft[key];
+        button.setAttribute("aria-checked", String(draft[key]));
+        refreshBar();
+      } }
+    });
+    fields[key] = button;
+    return button;
+  }
+
+  function policyInput(channel, spec) {
+    var key = channel.key + "." + spec.key;
+    var title = channel.label + " · " + spec.label;
+    var err = h("div", { class: "row-err", attrs: { id: key + "-err" } });
+    var input = h("input", {
+      class: "field",
+      attrs: { type: "number", inputmode: "numeric", min: spec.min, max: spec.max, step: 1,
+        value: draft[key], "aria-label": title, "aria-describedby": key + "-err" }
+    });
+    function stepper(delta) {
+      return h("button", {
+        class: "step", text: delta < 0 ? "−" : "+",
+        attrs: { "aria-label": (delta < 0 ? "减少" : "增加") + title },
+        on: { click: function () {
+          var n = Number(input.value);
+          if (input.value === "" || !Number.isFinite(n)) n = spec.initial;
+          draft[key] = Math.min(spec.max, Math.max(spec.min, Math.round(n) + delta));
+          input.value = String(draft[key]);
+          refreshBar();
+        } }
+      });
+    }
+    fields[key] = input;
+    input._err = err;
+    input._limits = spec;
+    input._less = stepper(-1);
+    input._more = stepper(1);
+    bindField(input, key);
+    return h("div", { class: "pick-cell" },
+      h("div", { class: "stepper" }, input._less, input, h("span", { text: spec.unit }), input._more), err);
+  }
+
+  function selectionPanel() {
+    function line(title, make, hint) {
+      return h("div", { class: "pick-line" },
+        h("div", { class: "pick-label" }, h("span", { text: title }), hint ? h("small", { text: hint }) : null),
+        L.CHANNELS.map(function (channel) {
+          return h("div", { class: "pick-column " + channel.key }, make(channel));
+        })
+      );
+    }
+    var reset = h("button", { class: "btn sm", text: "恢复默认", on: { click: function () {
+      var defaults = L.draftFrom({});
+      L.POLICY_KEYS.forEach(function (key) { draft[key] = defaults[key]; paintField(key); });
+      refreshBar();
+    } } });
+    return h("section", { class: "settings-group selection-settings" },
+      h("h3", { class: "group-t" }, h("span", { text: "智能选线" }), reset),
+      h("div", { class: "list" },
+        line("通道", function (channel) {
+          return h("div", { class: "pick-heading" }, icon(channel.icon, "var(--channel)"), h("span", { text: channel.label }));
+        }),
+        line("自动优选", function (channel) { return settingSwitch(channel.auto, channel.label + "自动优选"); }),
+        L.POLICY_FIELDS.map(function (spec) {
+          return line(spec.label, function (channel) { return policyInput(channel, spec); }, spec.min + "～" + spec.max + " " + spec.unit);
+        }),
+        line("尊重手动节点选择", function (channel) {
+          return settingSwitch(channel.key + ".respectManual", channel.label + "尊重手动节点选择");
+        })
+      ),
+      h("p", { class: "group-f", text: "关闭自动优选仍会检测延迟。开启手动保护后，后台不会切换你指定的节点。冷却和最低评分提升设为 0 可取消对应限制。" })
     );
   }
 
@@ -218,7 +383,11 @@
     var coreSub = info.path ? ((info.version ? info.version + " · " : "") + info.path) : "尚未导入 mihomo.exe";
     var ports = L.portsFrom(PB.state && PB.state.core);
     var portRows = PORTS.map(function (item) {
-      var num = h("b", { class: "mono pb-num", text: String(ports[item[0]]) });
+      var num = h("button", {
+        class: "mono pb-num", text: String(ports[item[0]]),
+        attrs: { type: "button", title: "修改" + item[1] },
+        on: { click: function () { editPorts(item[0]); } }
+      });
       nums[item[0]] = num;
       var rowClass = "row has-ic" + (item[0] === "speed" ? " pb-port" : "");
       return h("div", { class: rowClass },
@@ -248,33 +417,13 @@
     mbSeg = seg("stMaxMB", [
       { v: 5, label: "5 MB" },
       { v: 10, label: "10 MB" },
-      { v: 25, label: "25 MB" }
+      { v: 25, label: "25 MB" },
+      { v: -1, label: "无上限" }
     ], draft.speedTestMaxMB, "sm");
     fields.maxErr = h("div", { class: "row-err", text: "" });
-    var exeRows = EXES.map(function (item) {
-      var input = h("input", {
-        class: "field mono",
-        attrs: { "aria-label": item[1], value: draft[item[0]], spellcheck: "false", placeholder: item[0] === "customCursorExe" ? labelOf("cursor") : item[2] }
-      });
-      fields[item[0]] = input;
-      var button = h("button", { class: "btn sm", text: "浏览", on: { click: function () { browseExe(item[0], input); } } });
-      return h("div", { class: "row stack" },
-        h("div", { class: "row-title", text: item[1] }),
-        h("div", { class: "path-input" }, input, button)
-      );
-    });
     var prefRows = PREFS.map(function (item) {
       var title = item[0] === "syncUserEnv" ? labelOf("env") : item[1];
-      var button = h("button", {
-        class: "sw",
-        attrs: { role: "switch", "aria-checked": draft[item[0]] ? "true" : "false", "aria-label": title },
-        on: { click: function (event) {
-          draft[item[0]] = !draft[item[0]];
-          event.currentTarget.setAttribute("aria-checked", draft[item[0]] ? "true" : "false");
-          refreshBar();
-        } }
-      });
-      fields[item[0]] = button;
+      var button = settingSwitch(item[0], title);
       return h("div", { class: "row" },
         h("div", { class: "row-main" },
           h("div", { class: "row-title", text: title }),
@@ -299,78 +448,84 @@
 
     add(root,
       h("div", { class: "settings" },
-        h("h3", { class: "group-t", text: "外观" }),
-        h("div", { class: "list" },
-          h("div", { class: "row has-ic" },
-            icon("sun", "#ff9f0a"),
-            h("div", { class: "row-main" },
-              h("div", { class: "row-title", text: "主题" }),
-              h("div", { class: "row-sub", text: "浅色玻璃为默认，深色适合夜间使用" })
+        settingsGroup("外观",
+          h("div", { class: "list" },
+            h("div", { class: "row has-ic" },
+              icon("sun", "#ff9f0a"),
+              h("div", { class: "row-main" },
+                h("div", { class: "row-title", text: "主题" }),
+                h("div", { class: "row-sub", text: "选择窗口外观" })
+              ),
+              themeSeg
             ),
-            themeSeg
-          ),
-          h("div", { class: "row has-ic" },
-            icon("layers", "var(--blue)"),
-            h("div", { class: "row-main" },
-              h("div", { class: "row-title", text: "玻璃透明度" }),
-              h("div", { class: "row-sub", text: "数值越高，侧栏和顶栏越透，背后的颜色越能透出来" })
-            ),
-            h("div", { class: "glass-ctl" }, glassRange, glassVal)
+            h("div", { class: "row has-ic" },
+              icon("layers", "var(--blue)"),
+              h("div", { class: "row-main" },
+                h("div", { class: "row-title", text: "玻璃透明度" }),
+                h("div", { class: "row-sub", text: "调节侧栏和浮层的透明度" })
+              ),
+              h("div", { class: "glass-ctl" }, glassRange, glassVal)
+            )
           )
         ),
-        h("h3", { class: "group-t", text: "内核" }),
-        h("div", { class: "list" }, h("div", { class: "row has-ic" },
-          icon("bolt", "var(--green)"),
-          h("div", { class: "row-main" },
-            h("div", { class: "row-title", text: "mihomo 内核" }),
-            h("div", { class: "row-sub", text: coreSub })
-          ),
-          h("div", { class: "row-actions" },
-            h("button", { class: "btn sm", text: labelOf("import"), on: { click: importBinary } }),
-            h("button", { class: "btn sm plain", text: "打开内核目录", on: { click: openCoreDir } }),
-            h("button", { class: "btn sm plain", text: "打开配置目录", on: { click: openConfigDir } })
-          )
-        )),
-        h("h3", { class: "group-t", text: "端口分配" }),
-        h("div", { class: "list" }, portRows),
-        h("p", { class: "group-f", text: "这些端口由程序分配，这里只读显示。端口如果变化，需要重启内核后才会生效。" }),
-        h("h3", { class: "group-t", text: "测速" }),
-        h("div", { class: "list" },
-          fieldRow("延迟测试地址", delayInput, "返回 204 即视为可用。留空使用内置地址。"),
-          fieldRow("网速测试下载地址", speedInput, "通过测速专用端口下载。留空使用 Cloudflare 测速地址。"),
-          h("div", { class: "row has-ic" },
-            icon("gauge", "var(--blue)"),
+        settingsGroup("内核",
+          h("div", { class: "list" }, h("div", { class: "row has-ic" },
+            icon("bolt", "var(--green)"),
             h("div", { class: "row-main" },
-              h("div", { class: "row-title", text: "单节点测速上限" }),
-              h("div", { class: "row-sub", text: "达到上限即结束该节点下载" }),
-              fields.maxErr
+              h("div", { class: "row-title", text: "mihomo 内核" }),
+              h("div", { class: "row-sub", text: coreSub })
             ),
-            mbSeg
+            h("div", { class: "row-actions" },
+              h("button", { class: "btn sm", text: labelOf("import"), on: { click: importBinary } }),
+              h("button", { class: "btn sm plain", text: "打开内核目录", on: { click: openCoreDir } }),
+              h("button", { class: "btn sm plain", text: "打开配置目录", on: { click: openConfigDir } })
+            )
+          ))
+        ),
+        settingsGroup("端口分配",
+          h("div", { class: "list" }, portRows),
+          h("p", { class: "group-f", text: "点击端口号即可修改，运行中应用更改会重启内核。" }),
+          h("button", { class: "btn sm", text: "修改端口", attrs: { id: "stEditPorts" }, on: { click: function () { editPorts(); } } })
+        ),
+        settingsGroup("测速",
+          h("div", { class: "list" },
+            fieldRow("延迟测试地址", delayInput, "返回 204 即视为可用。留空使用内置地址。"),
+            fieldRow("网速测试下载地址", speedInput, "通过测速专用端口下载。留空使用 Cloudflare 测速地址。"),
+            h("div", { class: "row has-ic speed-limit" },
+              icon("gauge", "var(--blue)"),
+              h("div", { class: "row-main" },
+                h("div", { class: "row-title", text: "单节点测速流量上限" }),
+                h("div", { class: "row-sub", text: "每个节点采样约 6 秒。无上限可能消耗大量流量。" }),
+                fields.maxErr
+              ),
+              mbSeg
+            )
           )
         ),
-        h("h3", { class: "group-t", text: "AI 工具路径覆盖" }),
-        h("div", { class: "list" }, exeRows),
-        h("p", { class: "group-f", text: "仅在绿色版或自定义安装目录导致无法自动检出时填写。" }),
-        h("h3", { class: "group-t", text: "通用" }),
-        h("div", { class: "list" }, prefRows),
-        h("h3", { class: "group-t", text: "关于" }),
-        h("div", { class: "list" }, h("div", { class: "row has-ic" },
-          icon("download", "var(--green)"),
-          h("div", { class: "row-main" },
-            h("div", { class: "row-title", text: "Proxy Box " + version }),
-            h("div", { class: "row-sub", text: aboutSub })
-          ),
-          h("div", { class: "row-actions" },
-            h("button", { class: "btn sm tinted", text: "检查更新", on: { click: openUpdate } }),
-            h("button", { class: "btn sm plain", text: "打开发布页", on: { click: openReleases } })
-          )
-        )),
+        selectionPanel(),
+        settingsGroup("通用",
+          h("div", { class: "list" }, prefRows)
+        ),
+        settingsGroup("关于",
+          h("div", { class: "list" }, h("div", { class: "row has-ic" },
+            icon("download", "var(--green)"),
+            h("div", { class: "row-main" },
+              h("div", { class: "row-title", text: "Proxy Box " + version }),
+              h("div", { class: "row-sub", text: aboutSub })
+            ),
+            h("div", { class: "row-actions" },
+              h("button", { class: "btn sm tinted", text: "检查更新", on: { click: openUpdate } }),
+              h("button", { class: "btn sm plain", text: "打开发布页", on: { click: openReleases } })
+            )
+          ))
+        ),
         saveBar
       )
     );
+    // Keep Save accessible without covering the last row of visible settings.
+    if (PB.setActions) PB.setActions(saveBar);
     bindField(delayInput, "delayTestURL");
     bindField(speedInput, "speedTestURL");
-    EXES.forEach(function (item) { bindField(fields[item[0]], item[0]); });
     bindSeg(themeSeg, function (value) {
       if (PB.theme && typeof PB.theme.set === "function") PB.theme.set(value);
     });
@@ -445,7 +600,9 @@
     if (!PB.state.snapshot) PB.state.snapshot = {};
     if (!PB.state.snapshot.appConfig) PB.state.snapshot.appConfig = {};
     Object.keys(body).forEach(function (key) {
-      PB.state.snapshot.appConfig[key] = body[key];
+      var cfg = PB.state.snapshot.appConfig;
+      if (key === "dailyRouting" || key === "aiRouting") cfg[key] = Object.assign({}, cfg[key], body[key]);
+      else cfg[key] = body[key];
     });
   }
 
@@ -521,18 +678,6 @@
     });
   }
 
-  function browseExe(key, input) {
-    PB.api("POST", "/api/browse-exe", {}).then(function (res) {
-      var path = res && res.path ? String(res.path) : "";
-      if (!path.trim()) return;
-      draft[key] = path;
-      if (input) input.value = path;
-      refreshBar();
-    }).catch(function (err) {
-      toast((err && err.message) || "选择文件失败", "err");
-    });
-  }
-
   function openUpdate() {
     if (typeof PB.openUpdate === "function") PB.openUpdate();
     else toast("更新面板还没有准备好", "err");
@@ -592,7 +737,7 @@
       if (typeof PB.topbar === "function") {
         PB.topbar({
           title: "设置",
-          sub: "外观、端口分配、测速参数与通用偏好",
+          sub: "外观、端口、测速、智能选线与通用偏好",
           actions: "",
           acc: ""
         });

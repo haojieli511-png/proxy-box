@@ -744,3 +744,22 @@ func TestUpdateConfigConcurrentFieldsBothStick(t *testing.T) {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 }
+
+func TestLegacyAppSettingsKeepAIAndLaunchOverrides(t *testing.T) {
+	dir := useDir(t)
+	body := []byte(`{"autoOptimizeNode":false,"nodeSelectionMode":"manual","manualNodeName":"JP","customCodexExe":"custom","aiRouting":{"cooldownMinutes":0}}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := mustConfig(t)
+	ai, on, manual := c.Selection(false)
+	want := DefaultSelectionPolicy()
+	want.CooldownMinutes = 0
+	if ai != want || on || !manual || c.CustomCodexExe != "custom" {
+		t.Fatalf("legacy selection lost: %+v", c)
+	}
+	d, on, manual := c.Selection(true)
+	if d != DefaultSelectionPolicy() || !on || manual {
+		t.Fatalf("unexpected daily state %+v", c)
+	}
+}

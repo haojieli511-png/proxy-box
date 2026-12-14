@@ -115,6 +115,8 @@ func (r *recordingTun) Start(context.Context, string, string, int) error {
 	return ErrTunServiceNotReady
 }
 
+func (r *recordingTun) Running(context.Context) (bool, error) { return false, nil }
+
 func (r *recordingTun) Stop(context.Context) error {
 	r.stops++
 	return nil
@@ -129,6 +131,8 @@ func (t *okTun) Start(context.Context, string, string, int) error {
 	t.starts++
 	return nil
 }
+
+func (t *okTun) Running(context.Context) (bool, error) { return true, nil }
 
 func (t *okTun) Stop(context.Context) error {
 	t.stops++
@@ -195,5 +199,17 @@ func TestManagerTunReloadAndSwitchMode(t *testing.T) {
 	}
 	if err := m.Stop(); err != nil || fake.stops != 1 {
 		t.Fatalf("Stop in TUN mode: err=%v stops=%d", err, fake.stops)
+	}
+}
+
+func TestDefaultDomainsIndependentOfManagedApps(t *testing.T) {
+	rules := renderRules(nil, nil, false, false)
+	for _, domain := range []string{"openai.com", "anthropic.com", "cursor.sh", "generativelanguage.googleapis.com"} {
+		if !contains(rules, "DOMAIN-SUFFIX,"+domain+","+mihomo.AIGroupName) {
+			t.Errorf("missing %s", domain)
+		}
+	}
+	if contains(rules, "DOMAIN-SUFFIX,googleapis.com,"+mihomo.AIGroupName) {
+		t.Fatal("unrelated Google API traffic routed by default")
 	}
 }

@@ -88,3 +88,13 @@ func TestMergeAppConfigKeepsAbsentFields(t *testing.T) {
 		t.Fatalf("saved removed fields: %s", raw)
 	}
 }
+
+func TestSaveUnlimitedAndRejectBadLimit(t *testing.T) {
+	useTempConfig(t)
+	if rec := postJSON(handleSaveConfig, `{"speedTestMaxMB":-1}`); rec.Code != 200 || mustAppConfig(t).SpeedTestMaxMB != -1 {
+		t.Fatal(rec.Body.String())
+	}
+	if rec := postJSON(handleSaveConfig, `{"speedTestMaxMB":-2}`); rec.Code == 200 || mustAppConfig(t).SpeedTestMaxMB != -1 {
+		t.Fatal("invalid change overwrote the unlimited option")
+	}
+}

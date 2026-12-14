@@ -14,7 +14,7 @@
   };
   var MODE_LABEL = { rule: "规则分流", global: "全局代理", direct: "全部直连" };
   var APP_IDS = ["cursor", "antigravity", "claude_code", "codex"];
-  var DIAG_TEXT = "查看本地端口、出口地区与 AI 服务";
+  var DIAG_TEXT = "检查端口、出口与服务";
 
   function util() {
     var host = typeof globalThis !== "undefined" ? globalThis : {};
@@ -339,18 +339,11 @@
     return busy ? "正在启动…" : "启动内核";
   }
 
-  function buttonIcon(primary) {
-    if (primary === "cancel") return "x";
-    if (primary === "stop") return "stop";
-    return "play";
-  }
-
   function quietName(name) {
     return name === "正在读取节点" || name === "节点列表暂不可用" || name === "内核未运行";
   }
 
   function delayHTML(tile) {
-    if (!tile.running) return '<span class="caption">启动内核后生效</span>';
     if (quietName(tile.name)) return "";
     if (tile.delay.kind === "value") {
       return '<span class="metric ' + tile.delay.cls + '"><i class="dot"></i>' + esc(tile.delay.label) + "<small>ms</small></span>";
@@ -366,20 +359,22 @@
   }
 
   function tileHTML(tile, aiBusy) {
-    var off = tile.running ? "" : " is-off";
-    var port = tile.port > 0 ? "127.0.0.1:" + tile.port : "端口未就绪";
-    var headAction = tile.group === "ai"
-      ? '<button type="button" class="btn sm tinted" id="ovOpt"' + (!tile.running || aiBusy ? " disabled" : "") + ">" + ic("sparkle") + (aiBusy ? "优选中…" : "一键优选") + "</button>"
-      : '<span class="ch-go">' + ic("chev-right") + "</span>";
-    var name = tile.running
-      ? esc(tile.name) + (tile.via ? '<span class="caption" style="font-weight:500"> → ' + esc(tile.via) + "</span>" : "")
-      : '<span class="caption" style="font-size:14px">' + esc(tile.name) + "</span>";
-    return '<article class="ch-tile' + off + '" data-ch="' + tile.group + '" data-go-ch="' + tile.group + '" tabindex="0" role="button" aria-label="' + esc(tile.title + "：" + tile.name) + '">' +
-      '<div class="ch-head"><span class="ch-icon">' + ic(tile.group === "ai" ? "sparkle" : "globe") + "</span>" +
-      '<div class="grow"><div class="ch-name">' + esc(tile.title) + '</div><div class="caption mono">' + esc(port) + "</div></div>" +
-      headAction + "</div>" +
-      '<div class="ch-node">' + name + "</div>" +
-      '<div class="ch-metrics">' + delayHTML(tile) + speedHTML(tile) + "</div></article>";
+    var ai = tile.group === "ai";
+    var port = tile.port > 0 ? "127.0.0.1:" + tile.port : "";
+    var copy = port ? '<button type="button" class="copy-port" data-copy-port="' + esc(port) + '" aria-label="复制' + esc(tile.title) + '地址" title="复制地址">' + ic("copy") + '</button>' : "";
+    var optimize = tile.running
+      ? '<button type="button" class="btn sm pick-node" data-pick="' + tile.group + '" id="' + (ai ? "ovOpt" : "ovDailyOpt") + '"' + (aiBusy ? " disabled" : "") + ">" + ic("sparkle") + (aiBusy ? "优选中…" : "智能优选") + "</button>" : "";
+    var nodeLabel = (util() && util().nodeLabel) || esc;
+    var name = '<span class="ellipsis">' + nodeLabel(tile.name) + "</span>" +
+      (tile.via ? '<span class="caption ellipsis">→ ' + nodeLabel(tile.via) + "</span>" : "");
+    return '<article class="ch-tile" data-ch="' + tile.group + '">' +
+      '<div class="ch-head"><span class="ch-icon">' + ic(ai ? "sparkle" : "globe") + '</span>' +
+      '<div class="grow"><h3 class="ch-name">' + esc(tile.title) + '</h3><div class="ch-address">' +
+      '<span>' + esc(port || "端口未就绪") + '</span>' + copy + '</div></div>' + optimize +
+      '<button type="button" class="ch-go" data-go-ch="' + tile.group + '" aria-label="选择' + esc(tile.title) + '节点">' + ic("chev-right") + '</button></div>' +
+      '<div class="ch-bottom">' + (tile.running
+        ? '<div class="ch-node">' + name + '</div><div class="ch-metrics">' + delayHTML(tile) + speedHTML(tile) + '</div>'
+        : '<span class="caption">等待内核启动</span><span class="ch-link">查看节点</span>') + '</div></article>';
   }
 
   function pageHTML(model) {
@@ -399,36 +394,40 @@
     var retry = geo.retry ? '<button type="button" class="btn sm" id="ovGeoRetry">重试</button>' : "";
     var subs = model.subs || { state: "error", text: "暂时无法读取订阅" };
     var soon = "";
+    var summary = "";
     if (subs.state === "ok" && subs.soon && subs.soon.name) {
       var days = subs.soon.days;
       var when = days < 0 ? "已过期" : days === 0 ? "今天到期" : days + " 天后到期";
+      summary = subs.soon.name + " " + when;
       soon = ' · <span style="color:var(--orange-text)">' + esc(subs.soon.name) + " " + esc(when) + "</span>";
     }
     var subsLine = subs.state === "ok"
       ? esc(subs.enabled + " 个启用 · " + subs.nodes + " 个节点") + soon
       : esc(subs.text || "暂时无法读取订阅");
     var apps = model.apps || appsSummary(null);
-    return '<div class="ov"><section class="hero ' + (hero.running ? "on" : "off") + '"><div class="hero-top">' +
-      '<div class="core-orb">' + ic("bolt") + "</div>" +
-      '<div class="hero-txt"><div class="kicker">' + esc(hero.kicker) + '</div><div class="hero-title" data-field="title">' + esc(hero.title) + '</div>' +
-      '<div class="caption" data-field="caption">' + esc(hero.caption) + "</div></div>" +
-      '<div class="hero-cta">' + importBtn +
-      '<button type="button" class="' + primaryClass + '" id="ovCore"' + (hero.busy ? " disabled" : "") + ">" + ic(buttonIcon(hero.primary)) + esc(buttonLabel(hero.primary, hero.busy)) + "</button></div></div>" +
-      progress + error +
-      '<div class="channels">' + tileHTML(daily, false) + tileHTML(ai, !!model.aiBusy) + "</div></section>" +
-      '<div class="ov-grid"><section class="card"><div class="card-h"><h3 class="card-t">路由模式</h3><span class="caption">热切换 · 无需重启</span></div>' +
+    var appLine = apps.on ? "已配置 " + apps.on + " 个应用" + (apps.dedicated ? " · 专属 " + apps.dedicated : "") : "未配置自定义应用";
+    return '<div class="ov"><section class="hero ' + (hero.running ? "on" : "off") + '">' +
+      '<div class="hero-txt"><div class="kicker"><span class="pulse' + (hero.running ? "" : " off") + '"></span>' + esc(hero.kicker) + '</div>' +
+      '<h2 class="hero-title" data-field="title" aria-live="polite">' + esc(hero.title) + '</h2>' +
+      '<p class="caption" data-field="caption">' + esc(hero.caption) + "</p></div>" +
+      '<div class="hero-cta"><button type="button" class="' + primaryClass + '" id="ovCore"' + (hero.busy ? " disabled" : "") + ">" +
+      ic(hero.primary === "cancel" ? "x" : "power") + esc(buttonLabel(hero.primary, hero.busy)) + "</button>" + importBtn + "</div>" +
+      (hero.running ? '<button class="live-preview" type="button" data-go="monitor" aria-label="查看实时连接"><span id="livePreview">正在读取流量…</span></button>' : "") +
+      progress + error + "</section>" +
+      tileHTML(daily, model.aiBusy === "daily") + tileHTML(ai, model.aiBusy === "ai") +
+      '<section class="card mode-card"><div class="card-h"><h3 class="card-t">路由模式</h3><span class="caption">' + (hero.running ? "切换后立即生效" : "启动后可切换") + '</span></div>' +
       (model.modeHTML || "") + '<p class="caption mode-desc" id="ovModeDesc">' + esc(modeText(model.mode)) + "</p></section>" +
       '<section class="card tg"><div class="row has-ic"><span class="row-ic" style="--c:var(--blue)">' + ic("desktop") + "</span>" +
       '<div class="row-main"><div class="row-title">系统代理</div><div class="row-sub" id="ovSysSub">' + esc(model.sysSub || "") + "</div></div>" +
       (model.sysSwitch || "") + "</div>" +
       '<div class="row has-ic"><span class="row-ic" style="--c:var(--orange)">' + ic("route") + "</span>" +
       '<div class="row-main"><div class="row-title">绕过中国大陆</div><div class="row-sub" id="ovGeoSub"><span data-field="geo">' + esc(geo.text || "") + "</span>" + retry + "</div></div>" +
-      (model.bypassSwitch || "") + "</div></section></div>" +
-      '<section class="list"><div class="row link has-ic" data-go="subs" tabindex="0" role="button"><span class="row-ic" style="--c:#5b5bd6">' + ic("layers") + "</span>" +
-      '<div class="row-main"><div class="row-title">订阅</div><div class="row-sub">' + subsLine + "</div></div>" + ic("chev-right") + "</div>" +
+      (model.bypassSwitch || "") + "</div></section>" +
+      '<section class="shortcuts"><div class="row link has-ic" data-go="subs" tabindex="0" role="button"><span class="row-ic" style="--c:#5b5bd6">' + ic("layers") + "</span>" +
+      '<div class="row-main"><div class="row-title">订阅管理</div><div class="row-sub" title="' + esc(summary) + '">' + subsLine + "</div></div>" + ic("chev-right") + "</div>" +
       '<div class="row link has-ic" data-go="tools" tabindex="0" role="button"><span class="row-ic" style="--c:#af52de">' + ic("route") + "</span>" +
-      '<div class="row-main"><div class="row-title">应用分流</div><div class="row-sub">' + esc(apps.text) + "</div></div>" + ic("chev-right") + "</div>" +
-      '<div class="row link has-ic" data-go="diag" tabindex="0" role="button"><span class="row-ic" style="--c:#8e8e93">' + ic("pulse") + "</span>" +
+      '<div class="row-main"><div class="row-title">应用分流</div><div class="row-sub">' + esc(appLine) + "</div></div>" + ic("chev-right") + "</div>" +
+      '<div class="row link has-ic" data-go="diag" tabindex="0" role="button"><span class="row-ic" style="--c:#12b89b">' + ic("pulse") + "</span>" +
       '<div class="row-main"><div class="row-title">连接诊断</div><div class="row-sub">' + esc(DIAG_TEXT) + "</div></div>" + ic("chev-right") + "</div></section></div>";
   }
 

@@ -56,26 +56,28 @@ type Status struct {
 
 // Manager owns config.yaml, the mihomo process, and its kill-on-close job.
 type Manager struct {
-	dir        string
-	mu         sync.Mutex
-	phase      phase
-	generation int
-	run        *running
-	params     ConfigParams
-	providers  []ProviderSpec
-	ports      Ports
-	version    string
-	configPath string
-	binaryPath string
-	onExit     func()
-	tun        TunController
-	viaTun     bool
+	dir         string
+	mu          sync.Mutex
+	phase       phase
+	generation  int
+	run         *running
+	params      ConfigParams
+	providers   []ProviderSpec
+	ports       Ports
+	version     string
+	configPath  string
+	binaryPath  string
+	onExit      func()
+	tun         TunController
+	viaTun      bool
+	cancelWatch context.CancelFunc
 }
 
 // TunController starts and stops mihomo when TUN needs a privileged helper.
 type TunController interface {
 	Start(ctx context.Context, binaryPath, coreDir string, ownerPID int) error
 	Stop(ctx context.Context) error
+	Running(ctx context.Context) (bool, error)
 }
 
 // SetTunController installs the privileged helper used when TUN is enabled.
@@ -167,6 +169,7 @@ func (m *Manager) Start(ctx context.Context, binaryPath string, params ConfigPar
 	}
 	logPath := filepath.Join(m.dir, LogFileName)
 	var child *running
+	var helper TunController
 	if params.TunEnabled && !tunCapsReady(binaryPath) {
 		m.mu.Lock()
 		tun := m.tun
@@ -180,9 +183,7 @@ func (m *Manager) Start(ctx context.Context, binaryPath string, params ConfigPar
 			}
 			return Status{}, fmt.Errorf("%w: %v", ErrTunServiceNotReady, err)
 		}
-		m.mu.Lock()
-		m.viaTun = true
-		m.mu.Unlock()
+		helper = tun
 	} else {
 		child, err = startChild(binaryPath, m.dir, logPath, []string{"-d", m.dir})
 		if err != nil {
@@ -191,15 +192,14 @@ func (m *Manager) Start(ctx context.Context, binaryPath string, params ConfigPar
 	}
 	m.mu.Lock()
 	if m.generation != gen {
-		via := m.viaTun
-		tun := m.tun
 		m.mu.Unlock()
 		cleanupRun(child)
-		if via && tun != nil {
-			_ = tun.Stop(context.Background())
+		if helper != nil {
+			_ = helper.Stop(context.Background())
 		}
 		return Status{}, ErrAlreadyRunning
 	}
+	m.viaTun = helper != nil
 	m.run = child
 	m.params = params
 	m.providers = cloneProviders(providers)
@@ -216,6 +216,9 @@ func (m *Manager) Start(ctx context.Context, binaryPath string, params ConfigPar
 		defer cancel()
 	}
 	ver, waitErr := waitReady(readyCtx, ports.Controller, params.Secret)
+	if waitErr == nil && params.FixedPorts {
+		waitErr = ports.waitListeners(readyCtx)
+	}
 	if waitErr != nil {
 		return Status{}, fmt.Errorf("mihomo not ready: %w\n%s", waitErr, logTail(logPath))
 	}
@@ -229,6 +232,10 @@ func (m *Manager) Start(ctx context.Context, binaryPath string, params ConfigPar
 	st = m.snapshot()
 	if child != nil {
 		go m.watchDone(gen, child)
+	} else {
+		watchCtx, cancel := context.WithCancel(context.Background())
+		m.cancelWatch = cancel
+		go m.watchTun(watchCtx, gen, helper, ports.Controller, params.Secret)
 	}
 	m.mu.Unlock()
 	return st, nil
@@ -251,11 +258,50 @@ func (m *Manager) watchDone(gen int, r *running) {
 		return
 	}
 	<-r.done
+	m.exited(gen, r)
+}
+
+// An explicit negative status is authoritative. If IPC is unavailable,
+// check the controller too before treating a transient failure as an exit.
+func (m *Manager) watchTun(ctx context.Context, gen int, helper TunController, port int, secret string) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/version", port)
+	misses := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		running, err := helper.Running(probe)
+		cancel()
+		if err != nil {
+			if _, err = fetchVersion(ctx, endpoint, secret); err == nil {
+				misses = 0
+				continue
+			}
+			misses++
+			if misses < 3 {
+				continue
+			}
+		} else if running {
+			misses = 0
+			continue
+		}
+		m.exited(gen, nil)
+		return
+	}
+}
+
+func (m *Manager) exited(gen int, r *running) {
 	m.mu.Lock()
 	if m.generation != gen || m.run != r || m.phase != phaseRunning {
 		m.mu.Unlock()
 		return
 	}
+	m.clearWatchLocked()
 	m.run = nil
 	m.phase = phaseStopped
 	m.generation++
@@ -267,6 +313,14 @@ func (m *Manager) watchDone(gen int, r *running) {
 	}
 }
 
+func (m *Manager) clearWatchLocked() {
+	if m.cancelWatch != nil {
+		m.cancelWatch()
+		m.cancelWatch = nil
+	}
+	m.viaTun = false
+}
+
 // Stop kills the child and closes the job. It is safe to call more than once.
 func (m *Manager) Stop() error {
 	m.mu.Lock()
@@ -274,13 +328,13 @@ func (m *Manager) Stop() error {
 	via := m.viaTun
 	tun := m.tun
 	m.run = nil
-	m.viaTun = false
+	m.clearWatchLocked()
 	m.phase = phaseStopped
 	m.generation++
 	m.mu.Unlock()
 	cleanupRun(run)
 	if via && tun != nil {
-		_ = tun.Stop(context.Background())
+		return tun.Stop(context.Background())
 	}
 	return nil
 }
@@ -310,11 +364,19 @@ func (m *Manager) Reload(ctx context.Context, params ConfigParams, providers []P
 	if err != nil {
 		return err
 	}
+	previous, err := os.ReadFile(path)
+	missing := os.IsNotExist(err)
+	if err != nil && !missing {
+		return err
+	}
 	if err := writeFileAtomic(path, []byte(body)); err != nil {
 		return err
 	}
 	if err := putConfigPath(ctx, port, params.Secret, path); err != nil {
-		return err
+		if missing {
+			return errors.Join(err, os.Remove(path))
+		}
+		return errors.Join(err, writeFileAtomic(path, previous))
 	}
 	m.mu.Lock()
 	if m.phase == phaseRunning {
@@ -343,6 +405,11 @@ func (m *Manager) SwitchMode(ctx context.Context, mode string) error {
 	secret := m.params.Secret
 	m.mu.Unlock()
 
+	// The dedicated listener switches between custom rules and a fixed proxy.
+	if (len(params.AppRoutes) > 0 || len(params.SiteRoutes) > 0) && (mode == ModeRule) != (params.Mode == ModeRule) {
+		params.Mode = mode
+		return m.Reload(ctx, params, providers)
+	}
 	if err := patchMode(ctx, port, secret, mode); err != nil {
 		return err
 	}

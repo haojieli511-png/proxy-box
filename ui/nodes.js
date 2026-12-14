@@ -434,7 +434,7 @@
       total += n;
       var on = f.region === key;
       chips += '<button type="button" class="rchip' + (on ? " on" : "") + '" data-region="' + PB.esc(key) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
-        '<span class="flag" style="--fc:' + PB.esc(F.regionColor(key)) + '" title="' + PB.esc(F.regionLabel(key)) + '">' + PB.esc(F.regionCode(key)) + "</span>" +
+        F.flagHTML(key) +
         PB.esc(F.regionLabel(key)) + '<span class="n">' + n + "</span></button>";
     }
     var activeN = F.activeFilterCount(f);
@@ -1344,6 +1344,7 @@
     },
     onSSE: function (msg) {
       if (!msg) return;
+      if (msg.type === "latency" && active) queueNodes();
       if (msg.type === "speedtest") onSpeedMsg(msg);
       else if (msg.type === "sync") {
         queueNodes();

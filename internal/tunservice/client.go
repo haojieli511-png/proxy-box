@@ -51,13 +51,19 @@ func (c Client) Running(ctx context.Context) (bool, error) {
 	if resp.StatusCode == http.StatusUnauthorized {
 		return false, ErrBadToken
 	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("tun status http %d", resp.StatusCode)
+	}
 	var body struct {
-		Running bool `json:"running"`
+		Running *bool `json:"running"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return false, err
 	}
-	return body.Running, nil
+	if body.Running == nil {
+		return false, fmt.Errorf("missing tun status")
+	}
+	return *body.Running, nil
 }
 
 func bytesTrim(msg []byte) string {

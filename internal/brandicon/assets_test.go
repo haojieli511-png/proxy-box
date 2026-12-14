@@ -25,6 +25,8 @@ func TestIconFiles(t *testing.T) {
 	root := repoRoot(t)
 	checkPNG(t, filepath.Join(root, "assets", "icon-1024.png"), 1024)
 	checkPNG(t, filepath.Join(root, "assets", "icon-256.png"), 256)
+	checkPNG(t, filepath.Join(root, "internal", "desktop", "icon-256.png"), 256)
+	checkPNG(t, filepath.Join(root, "ui", "mark.png"), 128)
 	ico, err := os.ReadFile(filepath.Join(root, "assets", "icon.ico"))
 	if err != nil {
 		t.Fatal(err)
@@ -37,8 +39,13 @@ func TestIconFiles(t *testing.T) {
 	if n != len(want) {
 		t.Fatalf("frames %d", n)
 	}
+	var frames [][]byte
 	for i, dim := range want {
-		got := ico[6+16*i]
+		entry := ico[6+16*i:]
+		offset := binary.LittleEndian.Uint32(entry[12:])
+		length := binary.LittleEndian.Uint32(entry[8:])
+		frames = append(frames, ico[offset:offset+length])
+		got := entry[0]
 		if got != dim {
 			t.Fatalf("frame %d dim %d want %d", i, got, dim)
 		}
@@ -50,14 +57,19 @@ func TestIconFiles(t *testing.T) {
 	if bytes.HasPrefix(manifest, []byte{0xEF, 0xBB, 0xBF}) {
 		t.Fatal("manifest has a BOM")
 	}
+	version, err := os.ReadFile(filepath.Join(root, "VERSION"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := `name="ProxyBox" version="` + strings.TrimPrefix(strings.TrimSpace(string(version)), "v") + `.0"`
 	text := string(manifest)
-	for _, needle := range []string{"PerMonitorV2", "true/pm", "asInvoker", "Microsoft.Windows.Common-Controls", "6.0.0.0"} {
+	for _, needle := range []string{identity, "PerMonitorV2", "true/pm", "asInvoker", "Microsoft.Windows.Common-Controls", "6.0.0.0"} {
 		if !strings.Contains(text, needle) {
 			t.Fatalf("manifest missing %s", needle)
 		}
 	}
-	checkSyso(t, filepath.Join(root, "rsrc_windows_amd64.syso"), 0x8664)
-	checkSyso(t, filepath.Join(root, "rsrc_windows_arm64.syso"), 0xAA64)
+	checkSyso(t, filepath.Join(root, "rsrc_windows_amd64.syso"), 0x8664, frames)
+	checkSyso(t, filepath.Join(root, "rsrc_windows_arm64.syso"), 0xAA64, frames)
 }
 
 func checkPNG(t *testing.T, path string, size int) {
@@ -76,7 +88,7 @@ func checkPNG(t *testing.T, path string, size int) {
 	}
 }
 
-func checkSyso(t *testing.T, path string, machine uint16) {
+func checkSyso(t *testing.T, path string, machine uint16, frames [][]byte) {
 	t.Helper()
 	f, err := pe.Open(path)
 	if err != nil {
@@ -93,6 +105,11 @@ func checkSyso(t *testing.T, path string, machine uint16) {
 			data, err := sect.Data()
 			if err != nil || len(data) < 16 {
 				t.Fatalf("%s rsrc %v", path, err)
+			}
+			for i, frame := range frames {
+				if !bytes.Contains(data, frame) {
+					t.Fatalf("%s has stale icon frame %d", path, i)
+				}
 			}
 		}
 	}

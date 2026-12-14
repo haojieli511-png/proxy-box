@@ -82,11 +82,11 @@ test("detectRegion matches each region in Chinese, flag, English, and abbreviati
     ["Germany 02", "de"],
     ["DE-03", "de"],
     ["Frankfurt 04", "de"],
-    ["法国 01", "eu"],
-    ["🇫🇷 家宽", "eu"],
-    ["France 02", "eu"],
-    ["FR-03", "eu"],
-    ["NL-04", "eu"],
+    ["法国 01", "fr"],
+    ["🇫🇷 家宽", "fr"],
+    ["France 02", "fr"],
+    ["FR-03", "fr"],
+    ["NL-04", "nl"],
   ];
   samples.forEach(function (pair) {
     assert.equal(F.detectRegion(pair[0]), pair[1], pair[0]);
@@ -96,13 +96,13 @@ test("detectRegion matches each region in Chinese, flag, English, and abbreviati
 test("detectRegion keeps in-word fragments and unknown places in the right bucket", function () {
   assert.equal(F.detectRegion("scan-relay"), "other");
   assert.equal(F.detectRegion("reconnect-01"), "other");
-  assert.equal(F.detectRegion("CN-2"), "other");
+  assert.equal(F.detectRegion("CN-2"), "cn");
   assert.equal(F.detectRegion("think"), "other");
   assert.equal(F.detectRegion("chunk"), "other");
   assert.equal(F.detectRegion("myhknet"), "other");
-  assert.equal(F.detectRegion("加拿大 01"), "other");
-  assert.equal(F.detectRegion("Sydney-1"), "other");
-  assert.equal(F.detectRegion("土耳其 01"), "other");
+  assert.equal(F.detectRegion("加拿大 01"), "ca");
+  assert.equal(F.detectRegion("Sydney-1"), "au");
+  assert.equal(F.detectRegion("土耳其 01"), "tr");
   assert.equal(F.regionLabel("other"), "其他");
   assert.equal(F.regionLabel("hk"), "香港");
   assert.equal(F.regionCode("hk"), "HK");
@@ -423,7 +423,9 @@ test("region codes stay two letters and nearby words do not steal a region", fun
     kr: "KR-1",
     uk: "GB-1",
     de: "DE-1",
-    eu: "FR-1",
+    eu: "Europe-1",
+    fr: "FR-1",
+    my: "MY-02",
   };
   Object.keys(samples).forEach(function (key) {
     assert.equal(F.detectRegion(samples[key]), key, samples[key]);
@@ -699,4 +701,42 @@ test("AI-Auto shows a friendly label while the submitted name stays original", f
     assert.equal((html.match(/⚡ AI-Auto/g) || []).length, 1);
   });
   assert.equal(F.displayNodeName("⚡ AUTO"), "⚡ AUTO");
+});
+
+test("regional flags work for compact node names, subscription prefixes and existing emoji", function () {
+  const samples = [
+    ["HongKong-01", "hk"], ["Hong-Kong-02", "hk"], ["🇭🇰 | HongKong-03", "hk"],
+    ["Malaysia02", "my"], ["馬來西亞 04", "my"], ["吉隆坡", "my"], ["MY01", "my"],
+    ["[US Provider] Malaysia02", "my"], ["[日本线路] 🇲🇾 | Malaysia04", "my"],
+    ["[HK] 04", "hk"], ["[日本线路] 线路 04", "other"], ["🇸🇬 01", "sg"],
+    ["Traffic Left: 98.80 GB", "other"], ["Expires: 2027-01-10", "other"],
+    ["剩余流量 10 GB", "other"], ["my network", "other"], ["unknown", "other"]
+  ];
+  for (const [name,region] of samples) assert.equal(F.detectRegion(name),region,name);
+
+  const name = "🇲🇾 | Malaysia02";
+  for (const render of [F.nodeCardHTML,F.nodeRowHTML]) {
+    const html = render({ name });
+    assert.ok(html.includes('data-id="'+name+'"'));
+    assert.equal(html.split("🇲🇾").length,2);
+    assert.match(html,/aria-label="马来西亚"/);
+    assert.match(html,/flags\/my\.svg/);
+    assert.match(html,/>Malaysia02</);
+    assert.doesNotMatch(render({name:"DIRECT"}),/flags\//);
+    assert.doesNotMatch(render({name:"Traffic Left: 98.80 GB"}),/flags\//);
+    assert.match(render({name:"⚡ AUTO",isAuto:true,resolvedTo:"HongKong-01"}),/flags\/hk\.svg/);
+  }
+});
+
+test("region chips reference only bundled SVGs and cannot inject paths", function () {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  for (const key of F.REGION_ORDER) {
+    if (key === "other") continue;
+    const code = F.regionCode(key).toLowerCase();
+    assert.ok(F.flagHTML(key).includes("flags/"+code+".svg"));
+    assert.ok(fs.existsSync(path.join(__dirname,"../ui/flags",code+".svg")),code);
+    assert.equal(F.detectRegion(F.regionLabel(key)),key,key);
+  }
+  for (const key of ["other","__proto__","constructor","../x","x')><img>"]) assert.equal(F.flagHTML(key),"");
 });

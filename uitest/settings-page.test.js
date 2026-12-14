@@ -144,7 +144,7 @@ test("the glass slider applies immediately and leaves the draft clean", function
   assert.equal(range.value, "41");
   assert.equal(range.attrs["aria-label"], "玻璃透明度");
   assert.equal(label.textContent, "41");
-  assert.equal(page.root.textContent.includes("数值越高，侧栏和顶栏越透，背后的颜色越能透出来"), true);
+  assert.equal(page.root.textContent.includes("调节侧栏和浮层的透明度"), true);
   range.value = "88";
   range.input();
   assert.equal(level, 88);
@@ -193,8 +193,8 @@ test("an equivalent sync does not mark settings dirty, and an edit does", functi
 test("settings copy follows platform and treats a missing platform as Windows", function () {
   function texts(platform) {
     const page = mount({}, platform);
-    const cursor = field(page.root, "Cursor 可执行文件路径");
-    const anti = field(page.root, "Antigravity 可执行文件路径");
+    assert.equal(page.root.textContent.includes("应用路径"),false);
+    assert.equal(page.root.textContent.includes("可执行文件路径"),false);
     const env = walk(page.root, []).find(function (node) {
       return node.tag === "BUTTON" && node.attrs.role === "switch" && /环境变量/.test(node.attrs["aria-label"] || "");
     });
@@ -202,29 +202,38 @@ test("settings copy follows platform and treats a missing platform as Windows", 
       return node.tag === "BUTTON" && /导入 mihomo/.test(node.textContent || "");
     });
     return {
-      placeholder: cursor && cursor.attrs.placeholder,
-      anti: anti && anti.attrs.placeholder,
       env: env && env.attrs["aria-label"],
       title: env && env.parent && env.parent.textContent,
       imported: imported && imported.textContent
     };
   }
   assert.deepEqual(texts(undefined), {
-    placeholder: "留空则自动检测 Cursor.exe",
-    anti: "留空则自动检测 Antigravity.exe",
     env: "写入 Windows 用户环境变量",
     title: "写入 Windows 用户环境变量让新打开的终端默认走专属通道",
     imported: "导入 mihomo.exe / .zip"
   });
   const mac = texts({ os: "darwin" });
-  assert.equal(mac.placeholder, "留空则自动检测 Cursor.app");
-  assert.equal(mac.anti, "留空则自动检测 Antigravity.exe");
   assert.equal(mac.env, "同步写入 Shell 环境变量 (~/.zshrc / ~/.bashrc)");
   assert.equal(mac.imported, "导入 mihomo / .gz / .zip");
   const linux = texts({ os: "linux" });
-  assert.equal(linux.placeholder, "留空则自动检测 cursor");
   assert.equal(linux.env, "同步写入 Shell 环境变量 (~/.zshrc / ~/.bashrc)");
   assert.equal(linux.imported, "导入 mihomo / .gz / .zip");
   assert.equal(texts({ os: "freebsd" }).imported, "导入 mihomo.exe / .zip");
-  assert.equal(texts(null).placeholder, "留空则自动检测 Cursor.exe");
+});
+
+test("selection comparison exposes separate switches and steppers in place of executable paths", function () {
+  const page = mount({ autoOptimizeNode: false, customCursorExe: "old.exe" });
+  const nodes = walk(page.root, []);
+  const get = label => nodes.find(n => n.attrs && n.attrs["aria-label"] === label);
+  assert.ok(page.root.textContent.includes("智能选线"));
+  assert.equal(page.root.textContent.includes("应用路径"), false);
+  assert.equal(get("专属通道自动优选").attrs["aria-checked"], "false");
+  assert.equal(get("日常代理自动优选").attrs["aria-checked"], "true");
+  get("增加日常代理 · 自动延迟检测周期").click();
+  assert.equal(get("日常代理 · 自动延迟检测周期").value, "4");
+  assert.equal(get("专属通道 · 自动延迟检测周期").value, "3");
+  get("专属通道 · 故障重试间隔").onInput("4");
+  assert.ok(page.root.textContent.includes("请输入 5～60 的整数"));
+  get("专属通道 · 故障重试间隔").onInput("5");
+  assert.ok(!page.root.textContent.includes("请输入 5～60 的整数"));
 });

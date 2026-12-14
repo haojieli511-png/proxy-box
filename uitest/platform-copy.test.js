@@ -8,7 +8,7 @@ const NAV = [
   ["overview", "总览", "1"],
   ["nodes", "代理节点", "2"],
   ["subs", "订阅管理", "3"],
-  ["tools", "应用分流", "4"],
+  ["tools", "智能分流", "4"],
   ["diag", "连接诊断", "5"],
   ["settings", "设置", "6"]
 ];
@@ -52,7 +52,7 @@ test("shortcut hints use ⌘ on macOS and Ctrl everywhere else, including a miss
     "总览  ⌘1",
     "代理节点  ⌘2",
     "订阅管理  ⌘3",
-    "应用分流  ⌘4",
+    "智能分流  ⌘4",
     "连接诊断  ⌘5",
     "设置  ⌘6"
   ]);

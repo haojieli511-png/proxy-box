@@ -5,40 +5,9 @@
   var GROUP_PROXY = "PROXY";
   var GROUP_AI = "🤖 AI-IDE";
 
-  var REGION_ORDER = ["hk", "tw", "jp", "sg", "us", "kr", "uk", "de", "eu", "other"];
-
-  var REGION_META = {
-    hk: { code: "HK", name: "香港", color: "#e5484d" },
-    tw: { code: "TW", name: "台湾", color: "#3e63dd" },
-    jp: { code: "JP", name: "日本", color: "#d6409f" },
-    sg: { code: "SG", name: "新加坡", color: "#ef5f00" },
-    us: { code: "US", name: "美国", color: "#6e56cf" },
-    kr: { code: "KR", name: "韩国", color: "#0090ff" },
-    uk: { code: "GB", name: "英国", color: "#3358d4" },
-    de: { code: "DE", name: "德国", color: "#a07800" },
-    eu: { code: "EU", name: "欧洲", color: "#0d74ce" },
-    other: { code: "··", name: "其他", color: "#8b8d98" },
-  };
-
-  var REGION_SRC = [
-    ["hk", "香港|🇭🇰|hong\\s*kong|港\\d|hktj|hkbn|hkix|hgc|hkt|(?:^|[^a-z])hk(?:[^a-z]|$)"],
-    ["tw", "台湾|台灣|🇹🇼|taiwan|台北|新北|彰化|高雄|(?:^|[^a-z])tw(?:[^a-z]|$)"],
-    ["jp", "日本|🇯🇵|japan|东京|東京|大阪|埼玉|tokyo|osaka|(?:^|[^a-z])jp(?:[^a-z]|$)"],
-    ["sg", "新加坡|狮城|獅城|🇸🇬|singapore|(?:^|[^a-z])sg(?:[^a-z]|$)"],
-    ["us", "美国|美國|🇺🇸|united\\s*states|america|洛杉矶|硅谷|圣何塞|西雅图|纽约|芝加哥|达拉斯|los\\s*angeles|san\\s*jose|seattle|(?:^|[^a-z])(?:us|usa)(?:[^a-z]|$)"],
-    ["kr", "韩国|韓國|🇰🇷|korea|首尔|首爾|seoul|(?:^|[^a-z])kr(?:[^a-z]|$)"],
-    ["uk", "英国|英國|🇬🇧|united\\s*kingdom|britain|伦敦|london|(?:^|[^a-z])(?:uk|gb)(?:[^a-z]|$)"],
-    ["de", "德国|德國|🇩🇪|germany|法兰克福|frankfurt|(?:^|[^a-z])de(?:[^a-z]|$)"],
-    ["eu", "法国|荷兰|瑞士|瑞典|芬兰|挪威|波兰|意大利|西班牙|爱尔兰|卢森堡|奥地利|🇫🇷|🇳🇱|🇨🇭|🇸🇪|🇫🇮|🇳🇴|🇵🇱|🇮🇹|🇪🇸|🇮🇪|france|netherlands|switzerland|ireland|europe|(?:^|[^a-z])(?:fr|nl|ch|se|fi|no|pl|it|es|ie|eu)(?:[^a-z]|$)"],
-  ];
-
-  var REGION_RE = [];
-  for (var ri = 0; ri < REGION_SRC.length; ri++) {
-    REGION_RE.push({ key: REGION_SRC[ri][0], re: new RegExp(REGION_SRC[ri][1], "i") });
-  }
-
-  var REGION_SET = { all: 1, other: 1 };
-  for (var rs = 0; rs < REGION_ORDER.length; rs++) REGION_SET[REGION_ORDER[rs]] = 1;
+  var regions = root.PBRegions || require("./regions.js");
+  var REGION_ORDER = regions.order;
+  var REGION_META = regions.meta;
 
   var DELAY_SET = { all: 1, alive: 1, "100": 1, "200": 1, "300": 1, "500": 1, custom: 1 };
   var SPEED_SET = { all: 1, tested: 1, "1": 1, "5": 1, "10": 1, "20": 1, custom: 1 };
@@ -77,7 +46,7 @@
       d.sub = sub ? sub : "all";
 
       var region = raw.region == null ? "all" : String(raw.region).trim().toLowerCase();
-      d.region = REGION_SET[region] ? region : "all";
+      d.region = REGION_META[region] ? region : "all";
 
       var delayPreset = raw.delayPreset == null ? "all" : String(raw.delayPreset).trim().toLowerCase();
       d.delayPreset = DELAY_SET[delayPreset] ? delayPreset : "all";
@@ -176,15 +145,7 @@
     return type === "direct" || type === "reject" || type === "rejectdrop";
   }
 
-  function detectRegion(name) {
-    var raw = name == null ? "" : String(name).trim();
-    if (!raw) return "";
-    if (isUtilityName(raw)) return "";
-    for (var i = 0; i < REGION_RE.length; i++) {
-      if (REGION_RE[i].re.test(raw)) return REGION_RE[i].key;
-    }
-    return "other";
-  }
+  var detectRegion = regions.detect;
 
   function parseRate(name) {
     var raw = name == null ? "" : String(name);
@@ -228,11 +189,6 @@
   function regionCode(key) {
     var meta = regionMeta(key);
     return meta ? meta.code : "";
-  }
-
-  function regionColor(key) {
-    var meta = regionMeta(key);
-    return meta ? meta.color : "";
   }
 
   function regionCounts(nodes) {
@@ -562,11 +518,9 @@
     return '<span class="' + esc(badge.cls || "metric") + '"' + title + ">" + body + "</span>";
   }
 
-  function flagHTML(node) {
-    if (!node || node.isAuto || !node.region) return "";
-    var code = regionCode(node.region);
-    if (!code) return "";
-    return '<span class="flag" style="--fc:' + esc(regionColor(node.region)) + '" title="' + esc(regionLabel(node.region)) + '">' + esc(code) + "</span>";
+  function resolvedHTML(name) {
+    var key = detectRegion(name);
+    return regions.badge(key) + esc(regions.label(name, key));
   }
 
   function rateHTML(name, utility) {
@@ -598,13 +552,16 @@
     node = node || {};
     opt = opt || {};
     var name = node.name == null ? "" : String(node.name);
+    var utility = isUtilityNode(node);
+    var region = utility ? "" : node.region || detectRegion(name);
     return {
+      flag: regions.badge(region),
       node: node,
       opt: opt,
       name: name,
-      label: displayNodeName(name),
+      label: regions.label(displayNodeName(name), region),
       selected: opt.selected != null ? !!opt.selected : !!node.selected,
-      utility: isUtilityNode(node),
+      utility: utility,
     };
   }
 
@@ -646,7 +603,7 @@
     var proto = node.typeLabel || node.type || (view.utility ? "" : "—");
     var html = "";
     if (proto) html += '<span class="tag">' + esc(proto) + "</span>";
-    if (node.isAuto && node.resolvedTo) html += '<span class="tag via">当前 → ' + esc(node.resolvedTo) + "</span>";
+    if (node.isAuto && node.resolvedTo) html += '<span class="tag via">当前 → ' + resolvedHTML(node.resolvedTo) + "</span>";
     if (!view.utility) {
       var sub = node.subName || node.provider || "";
       if (sub) html += '<span class="tag">' + esc(sub) + "</span>";
@@ -662,7 +619,7 @@
     var auto = view.node.isAuto ? '<span class="tag">自动</span>' : "";
     var speed = view.utility ? "" : metricHTML(speedBadge(view.node, view.opt));
     return '<article class="nd-card' + sel + '" data-id="' + esc(view.name) + '" tabindex="0" role="button" aria-pressed="' + (view.selected ? "true" : "false") + '">' +
-      '<div class="nd-top">' + flagHTML(view.node) + auto + '<div class="nd-name" title="' + esc(view.label) + '">' + esc(view.label) + "</div>" + check + "</div>" +
+      '<div class="nd-top">' + view.flag + auto + '<div class="nd-name" title="' + esc(view.label) + '">' + esc(view.label) + "</div>" + check + "</div>" +
       '<div class="nd-tags">' + tagsHTML(view) + "</div>" +
       '<div class="nd-foot">' + metricHTML(delayBadge(view.node, view.opt)) + speed + actsHTML(view.node, view.opt) + "</div></article>";
   }
@@ -672,12 +629,12 @@
     var sel = view.selected ? " is-sel" : "";
     var check = view.selected ? '<span class="nd-check sm" title="当前使用">' + icon("check") + "</span>" : "";
     var auto = view.node.isAuto ? '<span class="tag">自动</span>' : "";
-    var via = view.node.isAuto && view.node.resolvedTo ? '<span class="caption"> → ' + esc(view.node.resolvedTo) + "</span>" : "";
+    var via = view.node.isAuto && view.node.resolvedTo ? '<span class="caption"> → ' + resolvedHTML(view.node.resolvedTo) + "</span>" : "";
     var sub = view.utility ? "—" : (view.node.subName || view.node.provider || "—");
     var proto = view.node.typeLabel || view.node.type || "—";
     var speed = view.utility ? '<span class="metric none">—</span>' : metricHTML(speedBadge(view.node, view.opt));
     return '<div class="nd-tr' + sel + '" data-id="' + esc(view.name) + '" tabindex="0" role="button" aria-pressed="' + (view.selected ? "true" : "false") + '">' +
-      '<div class="c-name">' + flagHTML(view.node) + auto + '<span class="ellipsis" title="' + esc(view.label) + '">' + esc(view.label) + via + "</span>" + rateHTML(view.name, view.utility) + check + "</div>" +
+      '<div class="c-name">' + view.flag + auto + '<span class="ellipsis" title="' + esc(view.label) + '">' + esc(view.label) + via + "</span>" + rateHTML(view.name, view.utility) + check + "</div>" +
       '<div class="c-proto">' + esc(proto) + "</div>" +
       '<div class="c-sub">' + esc(sub) + "</div>" +
       "<div>" + metricHTML(delayBadge(view.node, view.opt)) + "</div>" +
@@ -817,7 +774,7 @@
     detectRegion: detectRegion,
     regionLabel: regionLabel,
     regionCode: regionCode,
-    regionColor: regionColor,
+    flagHTML: regions.badge,
     regionCounts: regionCounts,
     parseRate: parseRate,
     formatRate: formatRate,

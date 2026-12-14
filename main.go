@@ -20,10 +20,12 @@ import (
 
 	"proxy-box/internal/configstore"
 	"proxy-box/internal/configurator"
+	"proxy-box/internal/core"
 	"proxy-box/internal/desktop"
 	"proxy-box/internal/detector"
 	"proxy-box/internal/diagnostics"
 	"proxy-box/internal/launcher"
+	"proxy-box/internal/mihomo"
 	"proxy-box/internal/platform"
 	"proxy-box/internal/singleinstance"
 	"proxy-box/internal/speedtest"
@@ -165,7 +167,11 @@ func main() {
 
 	appUpdater := updater.New(appVersion)
 	hub := newSSEHub()
-	rt := newAppRuntime(hub)
+	rt, err := newAppRuntime(hub)
+	if err != nil {
+		showMessageBox("Proxy Box 启动失败", err.Error(), 0x10)
+		return
+	}
 	sched := startSubScheduler(rt)
 	watchCtx, stopWatch := context.WithCancel(context.Background())
 	stopRuntime := func() {
@@ -311,48 +317,10 @@ func startLiveWatcher(ctx context.Context, hub *sseHub, trayMgr *tray.Manager, r
 	if ctx.Err() != nil {
 		return
 	}
-	cfg, _ := configstore.LoadConfig()
 	prevStamp := detector.FastConfigStamp()
 	prevSnap := detector.DetectAll()
-	lastOptimizeAt := time.Time{}
-
-	// Startup self-heal: upgrade v1 Script.js -> v2 (fixes HK01 regex, lazy:false & CursorBox.exe rule)
-	// and auto-optimize node if currently sitting on a restricted/dead node.
-	go func() {
-		timer := time.NewTimer(1200 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		initSnap := detector.DetectAll()
-		changed := false
-		reason := ""
-
-		if initSnap.AppConfig.IsAutoOptimizeEnabled() && initSnap.AppConfig.NodeSelectionMode != "manual" &&
-			initSnap.ActiveClient.ControllerReachable && initSnap.ActiveClient.IsolatedGroup {
-			if !initSnap.ActiveClient.ActiveNodeCompliant || initSnap.ActiveClient.ActiveNodeDelayMs == 0 {
-				if opt, err := detector.OptimizeClientNode(initSnap.ActiveClient); err == nil {
-					changed = true
-					reason = opt.Message
-				}
-			}
-		}
-
-		if changed {
-			fresh := detector.DetectAll()
-			hub.broadcast(sseEvent{
-				Type:       "sync",
-				Reason:     reason,
-				ShouldDiag: true,
-				Snapshot:   &fresh,
-			})
-		}
-	}()
+	go rt.watchSelection(ctx, core.ProxyGroupName)
+	go rt.watchSelection(ctx, mihomo.AIGroupName)
 
 	ticker := time.NewTicker(1200 * time.Millisecond)
 	defer ticker.Stop()
@@ -368,7 +336,6 @@ func startLiveWatcher(ctx context.Context, hub *sseHub, trayMgr *tray.Manager, r
 			return
 		}
 		tickCount++
-		cfg, _ = configstore.LoadConfig()
 		currStamp := detector.FastConfigStamp()
 		stampChanged := currStamp != prevStamp
 
@@ -378,6 +345,7 @@ func startLiveWatcher(ctx context.Context, hub *sseHub, trayMgr *tray.Manager, r
 		}
 
 		curr := detector.DetectAll()
+		cfg := curr.AppConfig
 		if ctx.Err() != nil {
 			return
 		}
@@ -408,39 +376,9 @@ func startLiveWatcher(ctx context.Context, hub *sseHub, trayMgr *tray.Manager, r
 			shouldDiag = true
 		}
 
-		// 2. Auto-optimize ONLY CursorBox's isolated 🤖 AI-IDE group when subscription changes or node becomes restricted
-		//    Respects user's manual node selection unless subscription itself changed!
-		needOptimize := false
 		if profileChanged {
 			reasons = append(reasons, fmt.Sprintf("检测到订阅/配置更新（%s）", currClient.ActiveProfileName))
 			shouldDiag = true
-			if cfg.IsAutoOptimizeEnabled() && currClient.ControllerReachable && currClient.IsolatedGroup {
-				needOptimize = true
-			}
-		} else if cfg.IsAutoOptimizeEnabled() && cfg.NodeSelectionMode != "manual" &&
-			currClient.ControllerReachable && currClient.IsolatedGroup &&
-			(!currClient.ActiveNodeCompliant || (nodeChanged && currClient.ActiveNodeDelayMs == 0)) {
-			if time.Since(lastOptimizeAt) > 15*time.Second {
-				needOptimize = true
-			}
-		}
-
-		if needOptimize && time.Since(lastOptimizeAt) > 6*time.Second {
-			lastOptimizeAt = time.Now()
-			if profileChanged {
-				pause := time.NewTimer(900 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					pause.Stop()
-					return
-				case <-pause.C:
-				}
-			}
-			if opt, err := detector.OptimizeClientNode(currClient); err == nil {
-				reasons = append(reasons, opt.Message)
-				shouldDiag = true
-				curr = detector.DetectAll()
-			}
 		}
 
 		if tunChanged && len(reasons) == 0 {
@@ -494,7 +432,9 @@ func startLocalAPIServer(hub *sseHub, rt *appRuntime, appUpdater *updater.Update
 
 	mux.HandleFunc("/api/events", handleEvents(hub))
 	mux.HandleFunc("/api/snapshot", handleSnapshot)
-	mux.HandleFunc("/api/optimize-node", handleOptimizeNode(hub))
+	if rt != nil {
+		mux.HandleFunc("/api/optimize-node", rt.handleOptimizeNode)
+	}
 	mux.HandleFunc("/api/launch", handleLaunch)
 	mux.HandleFunc("/api/shortcut", handleShortcut)
 	mux.HandleFunc("/api/open-backups", handleOpenBackups)

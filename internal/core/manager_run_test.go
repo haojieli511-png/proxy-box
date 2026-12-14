@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -308,4 +309,86 @@ func controllerPort(dir string) (int, error) {
 		return strconv.Atoi(portStr)
 	}
 	return 0, fmt.Errorf("no external-controller")
+}
+
+type monitoredTun struct {
+	ln    net.Listener
+	alive atomic.Bool
+}
+
+func (h *monitoredTun) Start(_ context.Context, _ string, dir string, _ int) error {
+	port, err := controllerPort(dir)
+	if err != nil {
+		return err
+	}
+	h.ln, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return err
+	}
+	h.alive.Store(true)
+	go http.Serve(h.ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			http.Error(w, "refused", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, `{"version":"test"}`)
+	}))
+	return nil
+}
+
+func (h *monitoredTun) Stop(context.Context) error {
+	h.alive.Store(false)
+	return h.ln.Close()
+}
+
+func (h *monitoredTun) Running(context.Context) (bool, error) { return h.alive.Load(), nil }
+
+func TestTunExitAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	bin := writeHeaderBinary(t, dir)
+	m := NewManager(dir)
+	helper := &monitoredTun{}
+	m.SetTunController(helper)
+	defer m.Stop()
+	exits := make(chan struct{}, 2)
+	m.SetExitHook(func() { exits <- struct{}{} })
+	params := ConfigParams{Secret: "test", Mode: ModeRule, TunEnabled: true}
+	st, err := m.Start(t.Context(), bin, params, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(st.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := params
+	changed.Mode = ModeGlobal
+	if err := m.Reload(t.Context(), changed, nil); err == nil {
+		t.Fatal("reload accepted")
+	}
+	if after, err := os.ReadFile(st.ConfigPath); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("rejected reload changed config: %v", err)
+	}
+	if err := helper.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exits:
+	case <-time.After(4 * time.Second):
+		t.Fatal("missing exit hook")
+	}
+	if m.Status().Running {
+		t.Fatal("still running")
+	}
+	if _, err := m.Start(t.Context(), bin, params, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exits:
+		t.Fatal("unexpected second exit")
+	default:
+	}
 }

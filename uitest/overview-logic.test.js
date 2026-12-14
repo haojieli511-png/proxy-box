@@ -255,3 +255,16 @@ test("the import button follows platform and stays on Windows when platform is m
   assert.equal(button({ os: "freebsd" }).label, "导入 mihomo.exe / .zip");
   assert.equal(button(null).label, "导入 mihomo.exe / .zip");
 });
+
+test("channel navigation, copy and optimization are separate actions", function () {
+  const html = O.pageHTML({
+    daily: O.channelTile("daily", undefined, true, 38001),
+    ai: O.channelTile("ai", undefined, true, 38003)
+  });
+  assert.match(html, /data-copy-port="127\.0\.0\.1:38001"/);
+  assert.match(html, /data-copy-port="127\.0\.0\.1:38003"/);
+  assert.match(html, /<button [^>]*data-go-ch="daily"/);
+  assert.match(html, /<button [^>]*data-go-ch="ai"/);
+  assert.match(html, /id="ovOpt"/);
+  assert.doesNotMatch(O.pageHTML({}), /data-copy-port=|id="ovOpt"/);
+});
