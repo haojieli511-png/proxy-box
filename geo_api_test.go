@@ -18,6 +18,7 @@ import (
 )
 
 func TestCoreParamsGeoReadyFollowsFiles(t *testing.T) {
+	useTempConfig(t)
 	dir := t.TempDir()
 	rt := &appRuntime{coreDir: dir}
 	settings := configstore.CoreSettings{

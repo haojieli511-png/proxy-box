@@ -11,6 +11,8 @@ import (
 )
 
 func TestAssembleBuiltinDetectsPrivilegedTunMihomo(t *testing.T) {
+	configstore.SetBaseDir(t.TempDir())
+	t.Cleanup(func() { configstore.SetBaseDir("") })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tun-secret" {
 			w.WriteHeader(http.StatusUnauthorized)

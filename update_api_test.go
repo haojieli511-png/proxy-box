@@ -17,6 +17,7 @@ type updateRoundTrip func(*http.Request) (*http.Response, error)
 func (f updateRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestUpdateApplyIgnoresRequestURL(t *testing.T) {
+	useTempConfig(t)
 	const digest = "sha256:abababababababababababababababababababababababababababababababab"
 	var mu sync.Mutex
 	var urls []string

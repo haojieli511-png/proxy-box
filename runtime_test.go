@@ -419,8 +419,7 @@ func TestModeSwitchProceedsWhileCoreStartIsBlocked(t *testing.T) {
 	useTempConfig(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	startDone := make(chan struct{})
 	fc := &fakeCore{}
 	rt := &appRuntime{
 		core:    &startGate{core: fc, started: started, release: release},
@@ -429,7 +428,13 @@ func TestModeSwitchProceedsWhileCoreStartIsBlocked(t *testing.T) {
 			return "mihomo.exe", nil
 		},
 	}
+	// Keep the temporary config in place until startCore finishes saving settings.
+	defer func() {
+		close(release)
+		<-startDone
+	}()
 	go func() {
+		defer close(startDone)
 		settings, err := configstore.LoadCoreSettings()
 		if err != nil {
 			return
